@@ -3314,6 +3314,8 @@ struct RenderColorAttachment {
     index: usize,
     is_surface: bool,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    level: u32,
+    slice: u32,
     resolve: Option<(Retained<ProtocolObject<dyn MTLTexture>>, bool)>,
     store: bool,
     clear: Option<wgt::Color>,
@@ -3323,6 +3325,8 @@ struct RenderColorAttachment {
 #[derive(Debug)]
 struct RenderDepthAttachment {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    level: u32,
+    slice: u32,
     clear: Option<f64>,
 }
 
@@ -3556,6 +3560,15 @@ impl RenderCandidate {
                 (None, None) => pass.set_color_attachment_load(color.index, texture),
             }
             .map_err(|e| alloc::format!("{e:?}"))?;
+            if color.level != 0 || color.slice != 0 {
+                pass.set_color_attachment_subresource(
+                    color.index,
+                    texture,
+                    color.level as usize,
+                    color.slice as usize,
+                )
+                .map_err(|e| alloc::format!("{e:?}"))?;
+            }
         }
         if let (Some(depth), Some(texture)) = (&self.depth, &depth_texture) {
             match depth.clear {
@@ -3563,6 +3576,14 @@ impl RenderCandidate {
                 None => pass.set_depth32_attachment_load(texture),
             }
             .map_err(|e| alloc::format!("{e:?}"))?;
+            if depth.level != 0 || depth.slice != 0 {
+                pass.set_depth_attachment_subresource(
+                    texture,
+                    depth.level as usize,
+                    depth.slice as usize,
+                )
+                .map_err(|e| alloc::format!("{e:?}"))?;
+            }
         }
         let allocator = device
             .new_mtl4_command_allocator()
