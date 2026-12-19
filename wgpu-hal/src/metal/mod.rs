@@ -726,9 +726,23 @@ impl Queue {
             } else {
                 unsafe { command.metal4_encode_transfers_on(&raw_device) }
             };
-            let Ok(Some(encoded)) = encoded else {
-                plans.push(None);
-                continue;
+            let encoded = match encoded {
+                Ok(Some(encoded)) => encoded,
+                Ok(None) => {
+                    // This may be an empty command buffer or one containing legacy-only work.
+                    self.shared
+                        .metal4_no_candidate
+                        .fetch_add(1, atomic::Ordering::Relaxed);
+                    plans.push(None);
+                    continue;
+                }
+                Err(_) => {
+                    self.shared
+                        .metal4_encode_fallback
+                        .fetch_add(1, atomic::Ordering::Relaxed);
+                    plans.push(None);
+                    continue;
+                }
             };
             let placeholder = self
                 .shared
@@ -749,6 +763,9 @@ impl Queue {
             });
             let (Ok(done), Ok(progress)) = (native.new_shared_event(), native.new_shared_event())
             else {
+                self.shared
+                    .metal4_submit_fallback
+                    .fetch_add(1, atomic::Ordering::Relaxed);
                 plans.push(None);
                 continue;
             };
@@ -796,6 +813,9 @@ impl Queue {
                 continue;
             };
             if !queue_usable {
+                self.shared
+                    .metal4_submit_fallback
+                    .fetch_add(1, atomic::Ordering::Relaxed);
                 continue;
             }
             // SAFETY: the retained native queue belongs to this device. Its ordering
@@ -806,22 +826,36 @@ impl Queue {
             // Schedule each wait immediately before its command, not all waits at
             // once: later gates depend on completion of earlier commands.
             if native_queue.wait_for_event(&gate.as_event(), 1).is_err() {
+                self.shared
+                    .metal4_submit_fallback
+                    .fetch_add(1, atomic::Ordering::Relaxed);
                 continue;
             }
             let mut frame = surface.as_ref().map(|surface| surface.lock());
             let surface_resources = match frame.as_ref() {
                 Some(frame) => match frame.import() {
                     Some(resources) => Some(resources),
-                    None => continue,
+                    None => {
+                        self.shared
+                            .metal4_submit_fallback
+                            .fetch_add(1, atomic::Ordering::Relaxed);
+                        continue;
+                    }
                 },
                 None => None,
             };
             if let Some((drawable, residency)) = &surface_resources {
                 if native_queue.add_layer_residency_set(residency).is_err() {
+                    self.shared
+                        .metal4_submit_fallback
+                        .fetch_add(1, atomic::Ordering::Relaxed);
                     continue;
                 }
                 if native_queue.wait_for_drawable(drawable).is_err() {
                     let _ = native_queue.remove_layer_residency_set(residency);
+                    self.shared
+                        .metal4_submit_fallback
+                        .fetch_add(1, atomic::Ordering::Relaxed);
                     continue;
                 }
             }
@@ -874,6 +908,10 @@ impl Queue {
                         .fetch_add(1, atomic::Ordering::AcqRel);
                 }
                 selected[index] = placeholder;
+            } else {
+                self.shared
+                    .metal4_submit_fallback
+                    .fetch_add(1, atomic::Ordering::Relaxed);
             }
             if let Some((_, residency)) = &surface_resources {
                 if native_queue.remove_layer_residency_set(residency).is_err() {
@@ -1014,6 +1052,27 @@ impl Queue {
         self.shared
             .metal4_render_submissions
             .load(atomic::Ordering::Acquire)
+    }
+
+    /// Returns cumulative command-buffer counts that did not take the native Metal 4 path:
+    /// no candidate (including empty buffers), encoding error, native submission failure,
+    /// and timeline unavailable, respectively. Concurrent reads are not a single snapshot.
+    #[cfg(feature = "metal-rust")]
+    pub fn metal4_fallback_counts(&self) -> [u64; 4] {
+        [
+            self.shared
+                .metal4_no_candidate
+                .load(atomic::Ordering::Relaxed),
+            self.shared
+                .metal4_encode_fallback
+                .load(atomic::Ordering::Relaxed),
+            self.shared
+                .metal4_submit_fallback
+                .load(atomic::Ordering::Relaxed),
+            self.shared
+                .metal4_no_timeline
+                .load(atomic::Ordering::Relaxed),
+        ]
     }
 
     /// Enables opt-in counting of drawables actually reported as presented.
@@ -1225,6 +1284,14 @@ pub struct QueueShared {
     #[cfg(feature = "metal-rust")]
     metal4_render_submissions: atomic::AtomicU64,
     #[cfg(feature = "metal-rust")]
+    metal4_no_candidate: atomic::AtomicU64,
+    #[cfg(feature = "metal-rust")]
+    metal4_encode_fallback: atomic::AtomicU64,
+    #[cfg(feature = "metal-rust")]
+    metal4_submit_fallback: atomic::AtomicU64,
+    #[cfg(feature = "metal-rust")]
+    metal4_no_timeline: atomic::AtomicU64,
+    #[cfg(feature = "metal-rust")]
     present_feedback_enabled: atomic::AtomicBool,
     #[cfg(feature = "metal-rust")]
     presented_drawables: Arc<atomic::AtomicU64>,
@@ -1314,6 +1381,14 @@ impl QueueShared {
             metal4_compute_submissions: atomic::AtomicU64::new(0),
             #[cfg(feature = "metal-rust")]
             metal4_render_submissions: atomic::AtomicU64::new(0),
+            #[cfg(feature = "metal-rust")]
+            metal4_no_candidate: atomic::AtomicU64::new(0),
+            #[cfg(feature = "metal-rust")]
+            metal4_encode_fallback: atomic::AtomicU64::new(0),
+            #[cfg(feature = "metal-rust")]
+            metal4_submit_fallback: atomic::AtomicU64::new(0),
+            #[cfg(feature = "metal-rust")]
+            metal4_no_timeline: atomic::AtomicU64::new(0),
             #[cfg(feature = "metal-rust")]
             present_feedback_enabled: atomic::AtomicBool::new(false),
             #[cfg(feature = "metal-rust")]
@@ -1456,6 +1531,9 @@ impl crate::Queue for Queue {
                         )
                     };
                 }
+                self.shared
+                    .metal4_no_timeline
+                    .fetch_add(command_buffers.len() as u64, atomic::Ordering::Relaxed);
             }
             #[cfg(feature = "metal-rust")]
             for command in command_buffers {

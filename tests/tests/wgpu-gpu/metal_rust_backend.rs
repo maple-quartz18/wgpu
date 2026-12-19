@@ -23,6 +23,7 @@ pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
     tests.push(METAL_RUST_QUEUE_MIXED_SUBMISSION_ORDER);
     tests.push(METAL_RUST_QUEUE_TEXTURE_COPY);
     tests.push(METAL_RUST_QUEUE_BUFFER_TEXTURE_COPY);
+    tests.push(METAL_RUST_FALLBACK_COUNTERS);
     tests.push(METAL_RUST_QUEUE_COMPUTE);
     tests.push(METAL_RUST_QUEUE_COMPUTE_THREADS);
     tests.push(METAL_RUST_QUEUE_RENDER);
@@ -1503,6 +1504,24 @@ static METAL_RUST_QUEUE_BUFFER_TEXTURE_COPY: GpuTestConfiguration = GpuTestConfi
                 );
             }
         }
+    });
+
+#[apply(gpu_test!)]
+static METAL_RUST_FALLBACK_COUNTERS: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default().test_features_limits().skip(FailureCase::backend(Backends::all() - Backends::METAL)))
+    .run_async(|ctx| async move {
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 256, usage: BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let before = unsafe { ctx.queue.as_hal::<wgpu::hal::api::Metal>() }.unwrap().metal4_fallback_counts();
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&buffer, 0, None);
+        // The debug marker flushes deferred transfers into the conventional Metal encoder.
+        encoder.insert_debug_marker("force legacy encoding");
+        ctx.queue.submit([encoder.finish()]).unwrap();
+        let after = unsafe { ctx.queue.as_hal::<wgpu::hal::api::Metal>() }.unwrap().metal4_fallback_counts();
+        assert!(after[0] > before[0], "legacy command buffer should be counted");
+        assert_eq!(&after[1..], &before[1..], "other fallback categories changed");
     });
 
 #[apply(gpu_test!)]
