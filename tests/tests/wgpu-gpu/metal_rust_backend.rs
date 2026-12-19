@@ -1932,6 +1932,7 @@ static METAL_RUST_QUEUE_RENDER_ATTACHMENT_SUBRESOURCES: GpuTestConfiguration =
             };
             let untouched = color.create_view(&view_desc(0, 0));
             let selected = color.create_view(&view_desc(1, 1));
+            let layer_only = color.create_view(&view_desc(0, 1));
             let selected_depth = depth.create_view(&view_desc(1, 1));
             let mut init = ctx.device.create_command_encoder(&Default::default());
             {
@@ -1982,9 +1983,33 @@ static METAL_RUST_QUEUE_RENDER_ATTACHMENT_SUBRESOURCES: GpuTestConfiguration =
                 .unwrap()
                 .metal4_render_submissions();
             assert!(after > before, "mip/layer render pass did not use Metal 4");
+            let mut layer_pass = ctx.device.create_command_encoder(&Default::default());
+            {
+                let attachments = [Some(wgpu::RenderPassColorAttachment {
+                    view: &layer_only,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })];
+                let _pass = layer_pass.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &attachments,
+                    ..Default::default()
+                });
+            }
+            ctx.queue.submit([layer_pass.finish()]).unwrap();
+            let after_layer = unsafe { ctx.queue.as_hal::<wgpu::hal::api::Metal>() }
+                .unwrap()
+                .metal4_render_submissions();
+            assert!(
+                after_layer > after,
+                "array-layer render pass did not use Metal 4"
+            );
             let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: 3072,
+                size: 4096,
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1993,6 +2018,7 @@ static METAL_RUST_QUEUE_RENDER_ATTACHMENT_SUBRESOURCES: GpuTestConfiguration =
                 (&color, 0, 0, 0, 4),
                 (&color, 1, 1, 1024, 2),
                 (&depth, 1, 1, 2048, 2),
+                (&color, 0, 1, 3072, 4),
             ] {
                 let mut source = texture.as_image_copy();
                 source.mip_level = mip;
@@ -2026,6 +2052,7 @@ static METAL_RUST_QUEUE_RENDER_ATTACHMENT_SUBRESOURCES: GpuTestConfiguration =
                 for col in 0..4 {
                     let offset = row * 256 + col * 4;
                     assert_eq!(&bytes[offset..offset + 4], &[0, 0, 255, 255]);
+                    assert_eq!(&bytes[3072 + offset..3076 + offset], &[0, 255, 0, 255]);
                 }
             }
             for row in 0..2 {
