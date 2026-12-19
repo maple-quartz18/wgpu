@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned, vec};
+use alloc::{borrow::ToOwned, format, vec};
 
 use pp_rs::token::PreprocessorError;
 
@@ -922,4 +922,59 @@ fn fragment_interface_limits_cover_inputs_and_outputs() {
         .errors
         .iter()
         .any(|e| matches!(e.kind, ErrorKind::InterfaceTooLarge { limit: 8 })));
+}
+
+#[test]
+fn rejects_deep_parentheses_and_expression_trees() {
+    let nested = format!(
+        "#version 450\nvoid main() {{ float x = {}1.0{}; }}",
+        "(".repeat(220),
+        ")".repeat(220)
+    );
+    let chain = format!(
+        "#version 450\nvoid main() {{ float x = 1.0{}; }}",
+        "+1.0".repeat(220)
+    );
+    for shader in [nested, chain] {
+        let error = Frontend::default()
+            .parse(&Options::from(ShaderStage::Vertex), &shader)
+            .unwrap_err();
+        assert!(
+            error
+                .errors
+                .iter()
+                .any(|e| matches!(e.kind, ErrorKind::RecursionLimitExceeded)),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_deep_array_types() {
+    let shader = format!(
+        "#version 450\nfloat values{};\nvoid main() {{}}",
+        "[1]".repeat(220)
+    );
+    let error = Frontend::default()
+        .parse(&Options::from(ShaderStage::Vertex), &shader)
+        .unwrap_err();
+    assert!(
+        error
+            .errors
+            .iter()
+            .any(|e| matches!(e.kind, ErrorKind::RecursionLimitExceeded)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn accepts_moderately_nested_parentheses() {
+    let shader = format!(
+        "#version 450\nvoid main() {{ float x = {}1.0{}; }}",
+        "(".repeat(16),
+        ")".repeat(16)
+    );
+    Frontend::default()
+        .parse(&Options::from(ShaderStage::Vertex), &shader)
+        .unwrap();
 }

@@ -122,9 +122,15 @@ pub enum ErrorKind {
     /// A variable with the same name already exists in the current scope.
     #[error("Variable already declared: {0}")]
     VariableAlreadyDeclared(String),
+    /// A GLSL type exceeds Naga's supported type size.
+    #[error("Type exceeds the maximum size")]
+    TypeTooLarge,
     /// The shader stage exceeds the permitted number of interface locations.
     #[error("Interface variables take more than {limit} locations")]
     InterfaceTooLarge { limit: u32 },
+    /// The shader exceeded the frontend's nesting or expression-height limit.
+    #[error("Shader nesting exceeds the frontend's safe depth limit")]
+    RecursionLimitExceeded,
     /// A semantic error was detected in the shader.
     #[error("{0}")]
     SemanticError(Cow<'static, str>),

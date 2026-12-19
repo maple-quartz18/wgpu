@@ -26,6 +26,8 @@ pub struct ParsingContext<'source> {
     /// Used to store tokens already consumed by the parser but that need to be backtracked
     backtracked_token: Option<Token>,
     last_meta: Span,
+    /// Live recursive-descent depth across all recursive GLSL parser productions.
+    recursion_depth: u32,
 }
 
 impl<'source> ParsingContext<'source> {
@@ -34,7 +36,28 @@ impl<'source> ParsingContext<'source> {
             lexer: lexer.peekable(),
             backtracked_token: None,
             last_meta: Span::default(),
+            recursion_depth: 0,
         }
+    }
+
+    /// Bounds live recursive-descent frames. Naga 31 uses more stack per
+    /// production than Naga 30, so this separate limit also fits a 2 MiB thread stack.
+    pub(super) fn track_recursion<F, R>(&mut self, meta: Span, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Self) -> Result<R>,
+    {
+        self.recursion_depth += 1;
+        const MAX_LIVE_PARSER_DEPTH: u32 = 64;
+        if self.recursion_depth > MAX_LIVE_PARSER_DEPTH {
+            self.recursion_depth -= 1;
+            return Err(Error {
+                kind: ErrorKind::RecursionLimitExceeded,
+                meta,
+            });
+        }
+        let ret = f(self);
+        self.recursion_depth -= 1;
+        ret
     }
 
     /// Helper method for backtracking from a consumed token
@@ -234,13 +257,15 @@ impl<'source> ParsingContext<'source> {
         module: &mut Module,
         global_expression_kind_tracker: &mut crate::proc::ExpressionKindTracker,
     ) -> Result<(Handle<Expression>, Span)> {
-        let mut ctx = Context::new(frontend, module, true, global_expression_kind_tracker)?;
-
-        let mut stmt_ctx = ctx.stmt_ctx();
-        let expr = self.parse_conditional(frontend, &mut ctx, &mut stmt_ctx, None)?;
-        let (root, meta) = ctx.lower_expect(stmt_ctx, frontend, expr, ExprPos::Rhs)?;
-
-        Ok((root, meta))
+        let fallback = self.last_meta;
+        let meta = self.peek(frontend).map_or(fallback, |t| t.meta);
+        self.track_recursion(meta, |this| {
+            let mut ctx = Context::new(frontend, module, true, global_expression_kind_tracker)?;
+            let mut stmt_ctx = ctx.stmt_ctx();
+            let expr = this.parse_conditional(frontend, &mut ctx, &mut stmt_ctx, None)?;
+            let (root, meta) = ctx.lower_expect(stmt_ctx, frontend, expr, ExprPos::Rhs)?;
+            Ok((root, meta))
+        })
     }
 }
 

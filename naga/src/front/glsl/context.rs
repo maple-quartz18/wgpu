@@ -426,7 +426,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Option<Handle<Expression>>, Span)> {
         let res = self.lower_inner(&stmt, frontend, expr, pos);
 
-        stmt.hir_exprs.clear();
+        stmt.clear();
         self.stmt_ctx = Some(stmt);
 
         res
@@ -446,7 +446,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Handle<Expression>, Span)> {
         let res = self.lower_expect_inner(&stmt, frontend, expr, pos);
 
-        stmt.hir_exprs.clear();
+        stmt.clear();
         self.stmt_ctx = Some(stmt);
 
         res
@@ -1538,12 +1538,97 @@ pub struct StmtContext {
     /// A arena of high level expressions which can be lowered through a
     /// [`Context`] to Naga's [`Expression`]s
     pub hir_exprs: Arena<HirExpr>,
+    /// Structural height (longest operand dependency path) of each `HirExpr`,
+    /// indexed by `Handle::index()`. Computed non-recursively as expressions are
+    /// constructed and bounded before recursive lowering ([`Context::lower_inner`]).
+    hir_heights: Vec<u32>,
 }
 
 impl StmtContext {
     const fn new() -> Self {
         StmtContext {
             hir_exprs: Arena::new(),
+            hir_heights: Vec::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.hir_exprs.clear();
+        self.hir_heights.clear();
+    }
+
+    /// Appends `expr` and checks its structural height (longest operand path) against
+    /// [`super::MAX_RECURSION_DEPTH`], returning a source-located error before lowering if
+    /// exceeded.
+    pub(crate) fn push_expr(&mut self, expr: HirExpr) -> Result<Handle<HirExpr>> {
+        let height = match expr.kind {
+            HirExprKind::Literal(_) | HirExprKind::Variable(_) => 0,
+            HirExprKind::Unary {
+                expr: ref child, ..
+            }
+            | HirExprKind::Select {
+                base: ref child, ..
+            }
+            | HirExprKind::PrePostfix {
+                expr: ref child, ..
+            } => self.hir_heights[child.index()] + 1,
+            HirExprKind::Binary {
+                ref left,
+                ref right,
+                ..
+            } => self.hir_heights[left.index()].max(self.hir_heights[right.index()]) + 1,
+            HirExprKind::Access {
+                ref base,
+                ref index,
+            } => self.hir_heights[base.index()].max(self.hir_heights[index.index()]) + 1,
+            HirExprKind::Assign { ref tgt, ref value } => {
+                self.hir_heights[tgt.index()].max(self.hir_heights[value.index()]) + 1
+            }
+            HirExprKind::Conditional {
+                ref condition,
+                ref accept,
+                ref reject,
+            } => {
+                self.hir_heights[condition.index()]
+                    .max(self.hir_heights[accept.index()])
+                    .max(self.hir_heights[reject.index()])
+                    + 1
+            }
+            HirExprKind::Call(ref call) => {
+                call.args
+                    .iter()
+                    .map(|a| self.hir_heights[a.index()])
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            }
+            HirExprKind::Method {
+                expr: ref obj,
+                ref args,
+                ..
+            } => {
+                args.iter()
+                    .map(|a| self.hir_heights[a.index()])
+                    .fold(self.hir_heights[obj.index()], u32::max)
+                    + 1
+            }
+            HirExprKind::Sequence { ref exprs } => {
+                exprs
+                    .iter()
+                    .map(|e| self.hir_heights[e.index()])
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            }
+        };
+        if height > super::MAX_RECURSION_DEPTH {
+            return Err(Error {
+                kind: ErrorKind::RecursionLimitExceeded,
+                meta: expr.meta,
+            });
+        }
+        let handle = self.hir_exprs.append(expr, Default::default());
+        self.hir_heights.push(height);
+        Ok(handle)
     }
 }

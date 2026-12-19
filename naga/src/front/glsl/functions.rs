@@ -1250,7 +1250,19 @@ impl Frontend {
                 _ => continue,
             };
             let ty = ctx.module.global_variables[arg.handle].ty;
-            *taken = interface_elements(&ctx.module.types, ty)
+            let count = interface_elements(&ctx.module.types, ty).ok_or_else(|| Error {
+                kind: ErrorKind::SemanticError("interface location overflow".into()),
+                meta: ctx.module.global_variables.get_span(arg.handle),
+            })?;
+            if let crate::Binding::Location { location, .. } = arg.binding {
+                if count > 0 && location.checked_add(count - 1).is_none() {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError("interface location overflow".into()),
+                        meta: ctx.module.global_variables.get_span(arg.handle),
+                    });
+                }
+            }
+            *taken = Some(count)
                 .and_then(|n| taken.checked_add(n))
                 .filter(|&n| n <= limit)
                 .ok_or_else(|| Error {
@@ -1538,15 +1550,47 @@ impl Context<'_> {
                     ref mut location, ..
                 } = *binding
                 {
-                    *location = location.checked_add(locations).ok_or_else(|| Error {
-                        kind: ErrorKind::SemanticError("interface location overflow".into()),
-                        meta: self.module.types.get_span(ty),
-                    })?;
+                    // The full variable range was checked before walking its leaves.
+                    *location = location.saturating_add(locations);
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+/// How many locations a stage interface variable of type `ty` takes, one for each scalar, vector
+/// or matrix, each an entry-point argument of its own; `None` past `u32`.
+fn interface_elements(types: &crate::UniqueArena<Type>, ty: Handle<Type>) -> Option<u32> {
+    match types[ty].inner {
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
+            let per_column = if matches!(rows, crate::VectorSize::Tri | crate::VectorSize::Quad)
+                && scalar == Scalar::F64
+            {
+                2
+            } else {
+                1
+            };
+            (columns as u32).checked_mul(per_column)
+        }
+        TypeInner::Vector {
+            size: crate::VectorSize::Tri | crate::VectorSize::Quad,
+            scalar: Scalar::F64,
+        } => Some(2),
+        TypeInner::Array {
+            base,
+            size: crate::ArraySize::Constant(size),
+            ..
+        } => size.get().checked_mul(interface_elements(types, base)?),
+        TypeInner::Struct { ref members, .. } => members.iter().try_fold(0u32, |sum, m| {
+            sum.checked_add(interface_elements(types, m.ty)?)
+        }),
+        _ => Some(1),
     }
 }
 
@@ -1669,20 +1713,4 @@ fn builtin_required_variations<'a>(args: impl Iterator<Item = &'a TypeInner>) ->
     }
 
     variations
-}
-
-/// How many locations a stage interface variable of type `ty` takes, one for each scalar, vector
-/// or matrix, each an entry-point argument of its own; `None` past `u32`.
-fn interface_elements(types: &crate::UniqueArena<Type>, ty: Handle<Type>) -> Option<u32> {
-    match types[ty].inner {
-        TypeInner::Array {
-            base,
-            size: crate::ArraySize::Constant(size),
-            ..
-        } => size.get().checked_mul(interface_elements(types, base)?),
-        TypeInner::Struct { ref members, .. } => members.iter().try_fold(0u32, |sum, m| {
-            sum.checked_add(interface_elements(types, m.ty)?)
-        }),
-        _ => Some(1),
-    }
 }

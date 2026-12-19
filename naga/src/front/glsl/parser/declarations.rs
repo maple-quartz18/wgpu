@@ -110,38 +110,42 @@ impl ParsingContext<'_> {
         //     initializer_list COMMA initializer
         if let Some(Token { mut meta, .. }) = self.bump_if(frontend, TokenValue::LeftBrace) {
             // initializer_list
-            let mut components = Vec::new();
-            loop {
-                // The type expected to be parsed inside the initializer list
-                let new_ty = element_or_member_type(ty, components.len(), &mut ctx.module.types);
+            let components = self.track_recursion(meta, |this| {
+                let mut components = Vec::new();
+                loop {
+                    // The type expected to be parsed inside the initializer list
+                    let new_ty =
+                        element_or_member_type(ty, components.len(), &mut ctx.module.types);
 
-                components.push(self.parse_initializer(frontend, new_ty, ctx)?.0);
+                    components.push(this.parse_initializer(frontend, new_ty, ctx)?.0);
 
-                let token = self.bump(frontend)?;
-                match token.value {
-                    TokenValue::Comma => {
-                        if let Some(Token { meta: end_meta, .. }) =
-                            self.bump_if(frontend, TokenValue::RightBrace)
-                        {
-                            meta.subsume(end_meta);
+                    let token = this.bump(frontend)?;
+                    match token.value {
+                        TokenValue::Comma => {
+                            if let Some(Token { meta: end_meta, .. }) =
+                                this.bump_if(frontend, TokenValue::RightBrace)
+                            {
+                                meta.subsume(end_meta);
+                                break;
+                            }
+                        }
+                        TokenValue::RightBrace => {
+                            meta.subsume(token.meta);
                             break;
                         }
-                    }
-                    TokenValue::RightBrace => {
-                        meta.subsume(token.meta);
-                        break;
-                    }
-                    _ => {
-                        return Err(Error {
-                            kind: ErrorKind::InvalidToken(
-                                token.value,
-                                vec![TokenValue::Comma.into(), TokenValue::RightBrace.into()],
-                            ),
-                            meta: token.meta,
-                        })
+                        _ => {
+                            return Err(Error {
+                                kind: ErrorKind::InvalidToken(
+                                    token.value,
+                                    vec![TokenValue::Comma.into(), TokenValue::RightBrace.into()],
+                                ),
+                                meta: token.meta,
+                            })
+                        }
                     }
                 }
-            }
+                Ok(components)
+            })?;
 
             Ok((
                 ctx.add_expression(Expression::Compose { ty, components }, meta)?,
@@ -557,9 +561,12 @@ impl ParsingContext<'_> {
         };
 
         let mut members = Vec::new();
-        let span = self.parse_struct_declaration_list(frontend, ctx, &mut members, layout)?;
+        let span = self.track_recursion(meta, |this| {
+            this.parse_struct_declaration_list(frontend, ctx, &mut members, layout)
+        })?;
         self.expect(frontend, TokenValue::RightBrace)?;
 
+        let depth = frontend.struct_depth(&members);
         let mut ty = ctx.module.types.insert(
             Type {
                 name: Some(ty_name),
@@ -570,6 +577,7 @@ impl ParsingContext<'_> {
             },
             Default::default(),
         );
+        frontend.set_type_depth(ty, depth, meta)?;
 
         let token = self.bump(frontend)?;
         let name = match token.value {
@@ -634,6 +642,7 @@ impl ParsingContext<'_> {
     ) -> Result<u32> {
         let mut span = 0;
         let mut align = Alignment::ONE;
+        let mut last_member;
 
         loop {
             // TODO: type_qualifier
@@ -653,8 +662,11 @@ impl ParsingContext<'_> {
                     layout,
                     &mut ctx.module.types,
                     &mut frontend.errors,
-                );
+                )?;
 
+                // The laid-out member has the same nesting as its original type.
+                let depth = frontend.type_depth(ty);
+                frontend.type_depths.insert(info.ty, depth);
                 let member_alignment = info.align;
                 span = member_alignment.round_up(span);
                 align = member_alignment.max(align);
@@ -666,7 +678,11 @@ impl ParsingContext<'_> {
                     offset: span,
                 });
 
-                span += info.span;
+                span = offset::member_end(span, info.span).ok_or(Error {
+                    kind: ErrorKind::TypeTooLarge,
+                    meta,
+                })?;
+                last_member = meta;
 
                 if self.bump_if(frontend, TokenValue::Comma).is_none() {
                     break;
@@ -680,8 +696,9 @@ impl ParsingContext<'_> {
             }
         }
 
-        span = align.round_up(span);
-
-        Ok(span)
+        offset::struct_span(span, align).ok_or(Error {
+            kind: ErrorKind::TypeTooLarge,
+            meta: last_member,
+        })
     }
 }

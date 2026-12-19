@@ -72,6 +72,11 @@ impl Default for InterfaceLimits {
 /// is capped (`auxil/mod.rs:141`).
 pub const MAX_FRAGMENT_OUTPUTS: u32 = 8;
 
+/// Implementation stack-safety limit on live GLSL parser recursion, array-dimension chains, and
+/// HIR expression tree height before lowering. Matches the vendored WGSL parser's
+/// `recursion_depth >= 200` precedent as a stack-safety bound, not a GLSL specification limit.
+pub const MAX_RECURSION_DEPTH: u32 = 200;
+
 /// Per-shader options passed to [`parse`](Frontend::parse).
 ///
 /// The [`From`] trait is implemented for [`ShaderStage`] to provide a quick way
@@ -207,6 +212,9 @@ pub struct Frontend {
 
     lookup_function: FastHashMap<String, FunctionDeclaration>,
     lookup_type: FastHashMap<String, Handle<Type>>,
+    /// The nesting depth of each array and struct type the parser built, bounded by
+    /// [`MAX_RECURSION_DEPTH`]; see `Frontend::set_type_depth`.
+    type_depths: FastHashMap<Handle<Type>, u32>,
 
     global_variables: Vec<(String, GlobalLookup)>,
 
@@ -223,6 +231,7 @@ impl Frontend {
 
         self.lookup_function.clear();
         self.lookup_type.clear();
+        self.type_depths.clear();
         self.global_variables.clear();
         self.entry_args.clear();
         self.layouter.clear();
