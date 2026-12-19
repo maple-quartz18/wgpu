@@ -730,9 +730,22 @@ impl Queue {
                 Ok(Some(encoded)) => encoded,
                 Ok(None) => {
                     // This may be an empty command buffer or one containing legacy-only work.
-                    self.shared
+                    let count = self
+                        .shared
                         .metal4_no_candidate
-                        .fetch_add(1, atomic::Ordering::Relaxed);
+                        .fetch_add(1, atomic::Ordering::Relaxed)
+                        + 1;
+                    static TRACE_FALLBACK: OnceCell<bool> = OnceCell::new();
+                    if *TRACE_FALLBACK
+                        .get_or_init(|| std::env::var_os("SUNRISE_METAL4_FALLBACK_TRACE").is_some())
+                        && count <= 65_536
+                        && (count <= 8 || count % 512 == 0)
+                    {
+                        eprintln!(
+                            "METAL4_FALLBACK no_candidate={count} label={:?}",
+                            command.raw.label()
+                        );
+                    }
                     plans.push(None);
                     continue;
                 }
