@@ -308,6 +308,9 @@ mod macos {
                 drop(surface_texture);
             } else {
                 self.window.pre_present_notify();
+                if std::env::var_os("SUNRISE_METALFX_PRESENT_TRACE").is_some() {
+                    wgpu::hal::metal::trace_next_metalfx_present(false);
+                }
                 self.queue.present(surface_texture);
             }
         }

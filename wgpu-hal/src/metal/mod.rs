@@ -64,6 +64,80 @@ use objc2_metal::{
 use objc2_quartz_core::CAMetalLayer;
 use wgpu_sync::{atomic, Condvar, Mutex, OnceCell, RwLock};
 
+#[cfg(feature = "metal-rust")]
+std::thread_local! {
+    static TRACE_NEXT_PRESENT: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+}
+#[cfg(feature = "metal-rust")]
+static TRACE_PRESENT_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+#[cfg(feature = "metal-rust")]
+static TRACE_PRESENT_SEEN: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+#[cfg(feature = "metal-rust")]
+static TRACE_PRESENT_LIMIT: OnceCell<usize> = OnceCell::new();
+#[cfg(feature = "metal-rust")]
+static TRACE_PRESENT_SKIP: OnceCell<usize> = OnceCell::new();
+
+#[cfg(feature = "metal-rust")]
+fn trace_present_limit() -> usize {
+    *TRACE_PRESENT_LIMIT.get_or_init(|| {
+        std::env::var("SUNRISE_METALFX_PRESENT_TRACE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|count| if count == 1 { 24 } else { count.min(600) })
+            .unwrap_or(0)
+    })
+}
+
+/// Mark the next presentation on this thread for a bounded Metal drawable callback trace.
+/// The caller should only use this for explicitly enabled diagnostics.
+#[cfg(feature = "metal-rust")]
+pub fn trace_next_metalfx_present(generated: bool) {
+    let enabled = TRACE_PRESENT_COUNT.load(atomic::Ordering::Relaxed) < trace_present_limit();
+    TRACE_NEXT_PRESENT.with(|value| {
+        value.set(if !enabled {
+            0
+        } else if generated {
+            1
+        } else {
+            2
+        })
+    });
+}
+
+#[cfg(feature = "metal-rust")]
+fn trace_metalfx_drawable(drawable: &ProtocolObject<dyn MTLDrawable>) {
+    let tag = TRACE_NEXT_PRESENT.with(|value| value.replace(0));
+    if tag == 0 {
+        return;
+    }
+    let skip = *TRACE_PRESENT_SKIP.get_or_init(|| {
+        std::env::var("SUNRISE_METALFX_PRESENT_SKIP")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(3600)
+    });
+    if TRACE_PRESENT_SEEN.fetch_add(1, atomic::Ordering::Relaxed) < skip {
+        return;
+    }
+    let index = TRACE_PRESENT_COUNT.fetch_add(1, atomic::Ordering::Relaxed);
+    if index >= trace_present_limit() {
+        return;
+    }
+    let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+        // SAFETY: Metal passes the live drawable to the callback for its duration.
+        let time = unsafe { ptr.as_ref() }.presentedTime();
+        let kind = if tag == 1 { "generated" } else { "real" };
+        eprintln!(
+            "Sunrise MetalFX drawable: sequence={index} kind={kind} presented_time={time:.9}"
+        );
+    });
+    // SAFETY: the block is valid; Metal copies it until the drawable callback runs.
+    unsafe {
+        drawable.addPresentedHandler(block2::RcBlock::as_ptr(&block));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Api;
 
@@ -1488,6 +1562,10 @@ impl crate::Queue for Queue {
         _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
         autoreleasepool(|_| {
+            #[cfg(feature = "metal-rust")]
+            if available!(macos = 10.15.4, ios = 13.0, tvos = 16.0, visionos = 1.0) {
+                trace_metalfx_drawable(&texture.drawable);
+            }
             #[cfg(not(feature = "metal-rust"))]
             let _ = surface;
             #[cfg(feature = "metal-rust")]
