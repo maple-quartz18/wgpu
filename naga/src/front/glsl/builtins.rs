@@ -1053,6 +1053,9 @@ fn inject_standard_builtins(
         "barrier" => declaration
             .overloads
             .push(module.add_builtin(Vec::new(), MacroCall::Barrier)),
+        "subgroupBarrier" => declaration
+            .overloads
+            .push(module.add_builtin(Vec::new(), MacroCall::SubgroupBarrier)),
         // Add common builtins with floats
         _ => inject_common_builtin(declaration, module, name, 4),
     }
@@ -1591,6 +1594,7 @@ pub enum MacroCall {
     BitCast(Sk),
     Derivate(Axis, Ctrl),
     Barrier,
+    SubgroupBarrier,
     /// SmoothStep needs a separate variant because it might need it's inputs
     /// to be splatted depending on the overload
     SmoothStep {
@@ -2083,7 +2087,17 @@ impl MacroCall {
             MacroCall::Barrier => {
                 ctx.emit_restart();
                 ctx.body.push(
-                    crate::Statement::ControlBarrier(crate::Barrier::all()),
+                    crate::Statement::ControlBarrier(
+                        crate::Barrier::all() - crate::Barrier::SUB_GROUP,
+                    ),
+                    meta,
+                );
+                return Ok(None);
+            }
+            MacroCall::SubgroupBarrier => {
+                ctx.emit_restart();
+                ctx.body.push(
+                    crate::Statement::ControlBarrier(crate::Barrier::SUB_GROUP),
                     meta,
                 );
                 return Ok(None);

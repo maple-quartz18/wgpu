@@ -120,6 +120,7 @@ fn parse_glsl(stage: naga::ShaderStage, inputs: &Inputs) {
     let options = naga::front::glsl::Options {
         stage,
         defines: Default::default(),
+        interface_limits: Default::default(),
     };
     for input in &inputs.inner {
         parser

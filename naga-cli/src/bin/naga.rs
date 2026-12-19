@@ -830,6 +830,7 @@ fn parse_input(input_path: &Path, input: Vec<u8>, params: &Parameters) -> anyhow
                         &naga::front::glsl::Options {
                             stage: shader_stage.0,
                             defines: params.defines.clone(),
+                            interface_limits: Default::default(),
                         },
                         &input,
                     )

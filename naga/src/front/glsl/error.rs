@@ -122,6 +122,9 @@ pub enum ErrorKind {
     /// A variable with the same name already exists in the current scope.
     #[error("Variable already declared: {0}")]
     VariableAlreadyDeclared(String),
+    /// The shader stage exceeds the permitted number of interface locations.
+    #[error("Interface variables take more than {limit} locations")]
+    InterfaceTooLarge { limit: u32 },
     /// A semantic error was detected in the shader.
     #[error("{0}")]
     SemanticError(Cow<'static, str>),

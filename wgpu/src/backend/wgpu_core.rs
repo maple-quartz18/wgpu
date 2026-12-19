@@ -1117,6 +1117,7 @@ impl dispatch::DeviceInterface for CoreDevice {
                         .iter()
                         .map(|&(key, value)| (String::from(key), String::from(value)))
                         .collect(),
+                    interface_limits: Default::default(),
                 };
                 wgc::pipeline::ShaderModuleSource::Glsl(Borrowed(shader), options)
             }

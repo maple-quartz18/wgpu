@@ -2127,6 +2127,7 @@ impl dispatch::DeviceInterface for WebDevice {
                         .iter()
                         .map(|&(key, value)| (String::from(key), String::from(value)))
                         .collect(),
+                    interface_limits: Default::default(),
                 };
                 let mut parser = front::glsl::Frontend::default();
                 parser

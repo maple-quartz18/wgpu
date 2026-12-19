@@ -633,6 +633,7 @@ fn convert_snapshots_glsl() {
                 &naga::front::glsl::Options {
                     stage,
                     defines: Default::default(),
+                    interface_limits: Default::default(),
                 },
                 &input.read_source(DIR_IN, true),
             )

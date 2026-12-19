@@ -877,3 +877,49 @@ fn expressions() {
         )
         .unwrap();
 }
+
+#[test]
+fn interface_limits_follow_stage_and_reset_between_parses() {
+    use super::InterfaceLimits;
+    let shader = "#version 450\nlayout(location=0) in vec4 input_values[3];\nvoid main() { gl_Position = input_values[0]; }";
+    let mut frontend = Frontend::default();
+    let mut options = Options::from(ShaderStage::Vertex);
+    options.interface_limits = InterfaceLimits {
+        vertex_attributes: 2,
+        inter_stage_variables: 8,
+    };
+    let error = frontend.parse(&options, shader).unwrap_err();
+    assert!(error
+        .errors
+        .iter()
+        .any(|e| matches!(e.kind, ErrorKind::InterfaceTooLarge { limit: 2 })));
+    options.interface_limits.vertex_attributes = 3;
+    frontend.parse(&options, shader).unwrap();
+    options.interface_limits.vertex_attributes = 2;
+    assert!(frontend.parse(&options, shader).is_err());
+}
+
+#[test]
+fn fragment_interface_limits_cover_inputs_and_outputs() {
+    use super::InterfaceLimits;
+    let mut frontend = Frontend::default();
+    let mut options = Options::from(ShaderStage::Fragment);
+    options.interface_limits = InterfaceLimits {
+        vertex_attributes: 8,
+        inter_stage_variables: 2,
+    };
+    let shader = "#version 450\nlayout(location=0) in vec4 input_values[3];\nlayout(location=0) out vec4 color;\nvoid main() { color = input_values[0]; }";
+    let error = frontend.parse(&options, shader).unwrap_err();
+    assert!(error
+        .errors
+        .iter()
+        .any(|e| matches!(e.kind, ErrorKind::InterfaceTooLarge { limit: 2 })));
+    options.interface_limits.inter_stage_variables = 3;
+    frontend.parse(&options, shader).unwrap();
+    let too_many_outputs = "#version 450\nlayout(location=0) out vec4 colors[9];\nvoid main() { colors[0] = vec4(1.0); }";
+    let error = frontend.parse(&options, too_many_outputs).unwrap_err();
+    assert!(error
+        .errors
+        .iter()
+        .any(|e| matches!(e.kind, ErrorKind::InterfaceTooLarge { limit: 8 })));
+}
