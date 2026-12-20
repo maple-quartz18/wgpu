@@ -966,19 +966,21 @@ impl Queue {
         // GPU progress must not wait for CPU feedback: a later native queue
         // wait may otherwise prevent the earlier feedback callback from firing.
         progress_cb.encodeSignalEvent_value(timeline.surface_progress.as_ref(), next);
-        // A separate serial queue publishes fences in order after feedback.
+        // Only host completion and resource retirement wait for driver feedback.
+        // External GPU consumers (e.g. MetalFX) must be signaled on progress_cb:
+        // their work may unblock later submissions needed to deliver that feedback.
         finish_cb.encodeWaitForEvent_value(timeline.surface_progress.as_ref(), next);
         for feedback in &feedback_events {
             finish_cb.encodeWaitForEvent_value(feedback.as_ref(), 1);
         }
         if let Some(event) = &signal_fence.shared_event {
-            finish_cb.encodeSignalEvent_value(event.as_ref(), signal_value);
+            progress_cb.encodeSignalEvent_value(event.as_ref(), signal_value);
         }
         finish_cb.encodeSignalEvent_value(timeline_event.as_ref(), next);
         {
             let mut signals = self.shared.pending_signals.lock();
             for (event, value) in signals.drain(..) {
-                finish_cb.encodeSignalEvent_value(event.as_ref(), value);
+                progress_cb.encodeSignalEvent_value(event.as_ref(), value);
                 event_owners.push(event_owner(event));
             }
         }
