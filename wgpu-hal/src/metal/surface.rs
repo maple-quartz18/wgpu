@@ -35,11 +35,45 @@ fn hosting_window(
 }
 
 impl super::Surface {
+    #[cfg(feature = "metal-rust")]
+    fn detach_layer(&self, layer: &CAMetalLayer) {
+        // Release the list lock before taking any queue lock (submit takes them in reverse).
+        let queues = core::mem::take(&mut *self.layer_queues.lock());
+        if queues.is_empty() {
+            return;
+        }
+        // SAFETY: queues are registered only after acquiring this layer's residency set.
+        let set: Option<Retained<ProtocolObject<dyn objc2_metal::MTLResidencySet>>> =
+            unsafe { objc2::msg_send![layer, residencySet] };
+        let Some(set) = set else { return };
+        // SAFETY: the retained read-only set still belongs to the configured device.
+        let raw = unsafe { metal_rust_ffi::LayerResidencySet::from_mtl_layer_residency_set(&set) };
+        let set = metal_rust::quartz_core::LayerResidencySet::from_ffi_layer_residency_set(raw);
+        for owner in queues.into_iter().filter_map(|weak| weak.upgrade()) {
+            let timeline = owner.metal4_timeline.lock();
+            if let Some(timeline) = timeline.as_ref() {
+                // SAFETY: the owner retains the queue; the timeline lock serializes access.
+                let queue = metal_rust::metal4::CommandQueue::from_ffi_command_queue(unsafe {
+                    metal_rust_ffi::Metal4CommandQueue::from_mtl4_command_queue(
+                        &timeline.native_queue,
+                    )
+                });
+                if queue.remove_layer_residency_set(&set).is_err() {
+                    timeline
+                        .failed
+                        .store(true, core::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+
     pub fn new(layer: Retained<CAMetalLayer>) -> Self {
         Self {
             render_layer: Mutex::new(layer),
             swapchain_format: RwLock::new(None),
             extent: RwLock::new(wgt::Extent3d::default()),
+            #[cfg(feature = "metal-rust")]
+            layer_queues: Default::default(),
             #[cfg(feature = "metal-rust")]
             metal4_presentations: Arc::new((
                 wgpu_sync::CondvarMutex::new(0),
@@ -299,6 +333,8 @@ impl crate::Surface for super::Surface {
             self.metal4_presentations
                 .1
                 .wait_while(&mut pending, |count| *count != 0);
+            drop(pending);
+            self.detach_layer(&render_layer);
         }
         render_layer.setDevice(Some(device_raw));
         render_layer.setPixelFormat(caps.map_format(config.format));
@@ -376,6 +412,8 @@ impl crate::Surface for super::Surface {
     }
 
     unsafe fn unconfigure(&self, _device: &super::Device) {
+        #[cfg(feature = "metal-rust")]
+        self.detach_layer(&self.render_layer.lock());
         *self.swapchain_format.write() = None;
     }
 
@@ -438,6 +476,7 @@ impl crate::Surface for super::Surface {
         #[cfg(feature = "metal-rust")]
         let frame = residency.as_ref().map(|set| {
             Arc::new(Mutex::new(super::Metal4SurfaceFrame {
+                queues: self.layer_queues.clone(),
                 active: true,
                 used: false,
                 drawable: Retained::as_ptr(&drawable) as usize,

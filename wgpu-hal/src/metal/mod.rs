@@ -647,9 +647,17 @@ impl Queue {
             .checked_add(1)
             .ok_or(crate::DeviceError::Lost)?;
         let raw_device = self.shared.raw.device();
-        let relay_done = raw_device
-            .newSharedEvent()
-            .ok_or(crate::DeviceError::OutOfMemory)?;
+        let relay_done = self.shared.take_gate()?;
+        let relay_value = relay_done.signaledValue() + 1;
+        let values: Vec<_> = command_buffers
+            .iter()
+            .map(|cmd| {
+                cmd.submission_gate
+                    .as_ref()
+                    .map_or(1, |gate| gate.signaledValue() + 1)
+            })
+            .collect();
+        let successor_value = |index: usize| values.get(index + 1).copied().unwrap_or(relay_value);
         let relay_cb = self
             .shared
             .raw
@@ -659,15 +667,6 @@ impl Queue {
             .shared
             .raw
             .commandBufferWithUnretainedReferences()
-            .ok_or(crate::DeviceError::Lost)?;
-        let completion_queue = timeline.completion_queue.clone();
-        let finish_cb = completion_queue
-            .commandBufferWithUnretainedReferences()
-            .ok_or(crate::DeviceError::Lost)?;
-        let timeline_event = timeline
-            .fence
-            .shared_event
-            .as_ref()
             .ok_or(crate::DeviceError::Lost)?;
         if timeline.value != 0 {
             relay_cb.encodeWaitForEvent_value(timeline.surface_progress.as_ref(), timeline.value);
@@ -710,10 +709,15 @@ impl Queue {
                 encoder.endEncoding();
             }
         }
-        let mut selected: Vec<_> = command_buffers
-            .iter()
-            .map(|command| command.raw.clone())
-            .collect();
+        // Each command signals the successor directly, regardless of which queue
+        // executes it. Only the final link needs a join before publishing progress.
+        let successor = |index: usize| {
+            command_buffers
+                .get(index + 1)
+                .and_then(|next| next.submission_gate.as_ref())
+                .unwrap_or(&relay_done)
+        };
+
         let mut plans = Vec::with_capacity(command_buffers.len());
         for command in command_buffers {
             let is_compute = command.compute_candidate.is_some();
@@ -739,7 +743,7 @@ impl Queue {
                     if *TRACE_FALLBACK
                         .get_or_init(|| std::env::var_os("SUNRISE_METAL4_FALLBACK_TRACE").is_some())
                         && count <= 65_536
-                        && (count <= 8 || count % 512 == 0)
+                        && (count <= 8 || count.is_multiple_of(512))
                     {
                         eprintln!(
                             "METAL4_FALLBACK no_candidate={count} label={:?}",
@@ -757,31 +761,6 @@ impl Queue {
                     continue;
                 }
             };
-            let placeholder = self
-                .shared
-                .raw
-                .commandBufferWithUnretainedReferences()
-                .ok_or(crate::DeviceError::Lost)?;
-            placeholder.encodeWaitForEvent_value(
-                command
-                    .submission_gate
-                    .as_ref()
-                    .expect("checked gate")
-                    .as_ref(),
-                1,
-            );
-            // SAFETY: this queue owns the live native device.
-            let native = metal_rust::Device::from_ffi_device(unsafe {
-                metal_rust_ffi::Device::from_mtl_device(&raw_device)
-            });
-            let (Ok(done), Ok(progress)) = (native.new_shared_event(), native.new_shared_event())
-            else {
-                self.shared
-                    .metal4_submit_fallback
-                    .fetch_add(1, atomic::Ordering::Relaxed);
-                plans.push(None);
-                continue;
-            };
             let gate = command
                 .submission_gate
                 .as_ref()
@@ -792,148 +771,20 @@ impl Queue {
                 metal_rust_ffi::__private::objects::metal::SharedEvent::from_retained_mtl_shared_event(gate)
             };
             let gate = metal_rust::metal::SharedEvent::from_ffi_shared_event(gate);
-            let done_ffi = done.into_ffi();
-            // SAFETY: the wrapper owns the same retained native shared event.
-            let done_raw = unsafe { done_ffi.as_mtl_shared_event() }.retain();
             plans.push(Some((
                 is_compute,
                 is_render,
                 encoded,
-                placeholder,
                 gate,
-                done_raw,
-                progress,
                 command
                     .render_candidate
                     .as_ref()
                     .and_then(|candidate| candidate.surface.clone()),
             )));
         }
-        let mut feedback_events = Vec::new();
-        let mut queue_usable = true;
-        for (index, plan) in plans.into_iter().enumerate() {
-            let Some((
-                is_compute,
-                is_render,
-                encoded,
-                placeholder,
-                gate,
-                done_raw,
-                progress,
-                surface,
-            )) = plan
-            else {
-                continue;
-            };
-            if !queue_usable {
-                self.shared
-                    .metal4_submit_fallback
-                    .fetch_add(1, atomic::Ordering::Relaxed);
-                continue;
-            }
-            // SAFETY: the retained native queue belongs to this device. Its ordering
-            // is serialized by the timeline mutex; this thread-local wrapper never crosses threads.
-            let native_queue = metal_rust::metal4::CommandQueue::from_ffi_command_queue(unsafe {
-                metal_rust_ffi::Metal4CommandQueue::from_mtl4_command_queue(&timeline.native_queue)
-            });
-            // Schedule each wait immediately before its command, not all waits at
-            // once: later gates depend on completion of earlier commands.
-            if native_queue.wait_for_event(&gate.as_event(), 1).is_err() {
-                self.shared
-                    .metal4_submit_fallback
-                    .fetch_add(1, atomic::Ordering::Relaxed);
-                continue;
-            }
-            let mut frame = surface.as_ref().map(|surface| surface.lock());
-            let surface_resources = match frame.as_ref() {
-                Some(frame) => match frame.import() {
-                    Some(resources) => Some(resources),
-                    None => {
-                        self.shared
-                            .metal4_submit_fallback
-                            .fetch_add(1, atomic::Ordering::Relaxed);
-                        continue;
-                    }
-                },
-                None => None,
-            };
-            if let Some((drawable, residency)) = &surface_resources {
-                if native_queue.add_layer_residency_set(residency).is_err() {
-                    self.shared
-                        .metal4_submit_fallback
-                        .fetch_add(1, atomic::Ordering::Relaxed);
-                    continue;
-                }
-                if native_queue.wait_for_drawable(drawable).is_err() {
-                    let _ = native_queue.remove_layer_residency_set(residency);
-                    self.shared
-                        .metal4_submit_fallback
-                        .fetch_add(1, atomic::Ordering::Relaxed);
-                    continue;
-                }
-            }
-            let callback_event = event_owner(done_raw.clone());
-            event_owners.push(Arc::clone(&callback_event));
-            let queue_failed = Arc::clone(&timeline.failed);
-            let fence_failed = Arc::clone(&signal_fence.failed);
-            if native_queue
-                .submit_with_callback(vec![encoded], None, move |result| {
-                    if result.is_err() {
-                        queue_failed.store(true, atomic::Ordering::Release);
-                        fence_failed.store(true, atomic::Ordering::Release);
-                    }
-                    if let Some(event) = &callback_event.shared_event {
-                        event.setSignaledValue(1);
-                    }
-                })
-                .is_ok()
-            {
-                if let Some(frame) = frame.as_mut() {
-                    frame.used = true;
-                }
-                // GPU progress must not depend on the CPU feedback callback: a
-                // later queue wait can otherwise prevent that callback firing.
-                // Final fence publication still waits for feedback separately.
-                if native_queue.signal_event(&progress.as_event(), 1).is_ok() {
-                    let progress_ffi = progress.into_ffi();
-                    // SAFETY: this wrapper owns the same retained shared event.
-                    let progress_raw = unsafe { progress_ffi.as_mtl_shared_event() }.retain();
-                    placeholder.encodeWaitForEvent_value(progress_raw.as_ref(), 1);
-                    event_owners.push(event_owner(progress_raw));
-                } else {
-                    // No later native waits may be queued if we need the CPU
-                    // callback for progress; remaining commands use fallbacks.
-                    queue_usable = false;
-                    placeholder.encodeWaitForEvent_value(done_raw.as_ref(), 1);
-                }
-                feedback_events.push(done_raw);
-                if is_render {
-                    self.shared
-                        .metal4_render_submissions
-                        .fetch_add(1, atomic::Ordering::AcqRel);
-                } else if is_compute {
-                    self.shared
-                        .metal4_compute_submissions
-                        .fetch_add(1, atomic::Ordering::AcqRel);
-                } else {
-                    self.shared
-                        .metal4_submissions
-                        .fetch_add(1, atomic::Ordering::AcqRel);
-                }
-                selected[index] = placeholder;
-            } else {
-                self.shared
-                    .metal4_submit_fallback
-                    .fetch_add(1, atomic::Ordering::Relaxed);
-            }
-            if let Some((_, residency)) = &surface_resources {
-                if native_queue.remove_layer_residency_set(residency).is_err() {
-                    timeline.failed.store(true, atomic::Ordering::Release);
-                    signal_fence.failed.store(true, atomic::Ordering::Release);
-                }
-            }
-        }
-
+        // One ticket for GPU progress and one for each accepted native callback.
+        // Reserve progress first so synchronous callbacks cannot retire us early.
+        let completion = Metal4Completion::register(timeline, signal_fence, signal_value, next);
         {
             let mut waits = self.shared.pending_waits.lock();
             for (event, value) in waits.drain(..) {
@@ -948,35 +799,27 @@ impl Queue {
                     .as_ref()
                     .expect("checked gate")
                     .as_ref(),
-                1,
+                values[0],
             );
         }
-        for (index, command) in command_buffers.iter().enumerate() {
+        let mut recycled = vec![event_owner(relay_done.clone())];
+        for command in command_buffers {
             let gate = command.submission_gate.as_ref().expect("checked gate");
-            event_owners.push(event_owner(gate.clone()));
-            selected[index].encodeSignalEvent_value(gate.as_ref(), 2);
-            if let Some(next_command) = command_buffers.get(index + 1) {
-                let next_gate = next_command.submission_gate.as_ref().expect("checked gate");
-                selected[index].encodeSignalEvent_value(next_gate.as_ref(), 1);
-            }
-            progress_cb.encodeWaitForEvent_value(gate.as_ref(), 2);
+            let owner = event_owner(gate.clone());
+            recycled.push(owner.clone());
+            event_owners.push(owner);
         }
-        relay_cb.encodeSignalEvent_value(relay_done.as_ref(), 1);
-        progress_cb.encodeWaitForEvent_value(relay_done.as_ref(), 1);
+        if command_buffers.is_empty() {
+            relay_cb.encodeSignalEvent_value(relay_done.as_ref(), relay_value);
+        }
+        progress_cb.encodeWaitForEvent_value(relay_done.as_ref(), relay_value);
         // GPU progress must not wait for CPU feedback: a later native queue
         // wait may otherwise prevent the earlier feedback callback from firing.
         progress_cb.encodeSignalEvent_value(timeline.surface_progress.as_ref(), next);
-        // Only host completion and resource retirement wait for driver feedback.
-        // External GPU consumers (e.g. MetalFX) must be signaled on progress_cb:
-        // their work may unblock later submissions needed to deliver that feedback.
-        finish_cb.encodeWaitForEvent_value(timeline.surface_progress.as_ref(), next);
-        for feedback in &feedback_events {
-            finish_cb.encodeWaitForEvent_value(feedback.as_ref(), 1);
-        }
         if let Some(event) = &signal_fence.shared_event {
             progress_cb.encodeSignalEvent_value(event.as_ref(), signal_value);
         }
-        finish_cb.encodeSignalEvent_value(timeline_event.as_ref(), next);
+
         {
             let mut signals = self.shared.pending_signals.lock();
             for (event, value) in signals.drain(..) {
@@ -987,11 +830,12 @@ impl Queue {
         // Event signals can unblock another queue before the signaling command
         // buffer has fully completed. Retain every event independently until
         // each unretained-reference command buffer has actually completed.
+        let owners = Arc::new(event_owners);
         for command in iter::once(&relay_cb)
-            .chain(selected.iter())
+            .chain(command_buffers.iter().map(|command| &command.raw))
             .chain(iter::once(&progress_cb))
         {
-            let owners = event_owners.clone();
+            let owners = owners.clone();
             let keepalive = block2::RcBlock::new(move |_cmd_buf| {
                 let _ = &owners;
             });
@@ -1000,23 +844,162 @@ impl Queue {
                 command.addCompletedHandler(block2::RcBlock::as_ptr(&keepalive));
             }
         }
-        let fence_sync = Arc::clone(&signal_fence.sync);
+        let pool = self.shared.gate_pool.clone();
+        let progress = completion.clone();
         let block = block2::RcBlock::new(move |_cmd_buf| {
-            let _keep_events_alive = &event_owners;
-            let _keep_queue_alive = &completion_queue;
-            let mut value = fence_sync.0.lock();
-            *value = (*value).max(signal_value);
-            drop(value);
-            fence_sync.1.notify_all();
+            progress.complete();
+            let mut pool = pool.lock();
+            let room = 512usize.saturating_sub(pool.len());
+            pool.extend(recycled.iter().take(room).cloned());
         });
-        // SAFETY: the block remains retained by Metal until this command buffer completes.
-        unsafe { finish_cb.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+        // SAFETY: Metal copies the handler and invokes it exactly once on completion.
+        unsafe { progress_cb.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
         relay_cb.commit();
-        for (index, command) in selected.iter().enumerate() {
-            command.commit();
-            // A substituted compute buffer leaves the original uncommitted; its
-            // Drop implementation owns the corresponding accounting decrement.
-            if core::ptr::eq(&**command, &*command_buffers[index].raw) {
+        // Enqueue each producer before the next queue starts waiting for it.
+        // This avoids filling the native submission ring with unresolved waits.
+        let mut queue_usable = true;
+        for (index, plan) in plans.into_iter().enumerate() {
+            let mut submitted = false;
+            'attempt: {
+                let Some((is_compute, is_render, encoded, gate, surface)) = plan else {
+                    break 'attempt;
+                };
+                if !queue_usable {
+                    self.shared
+                        .metal4_submit_fallback
+                        .fetch_add(1, atomic::Ordering::Relaxed);
+                    break 'attempt;
+                }
+                // SAFETY: the retained native queue belongs to this device. Its ordering
+                // is serialized by the timeline mutex; this thread-local wrapper never crosses threads.
+                let native_queue =
+                    metal_rust::metal4::CommandQueue::from_ffi_command_queue(unsafe {
+                        metal_rust_ffi::Metal4CommandQueue::from_mtl4_command_queue(
+                            // Keep compute and transfer traffic off the drawable queue.
+                            // The predecessor gate orders work across both queues.
+                            if is_render {
+                                &timeline.native_queue
+                            } else {
+                                &timeline.work_queue
+                            },
+                        )
+                    });
+                // Schedule each wait immediately before its command, not all waits at
+                // once: later gates depend on completion of earlier commands.
+                if native_queue
+                    .wait_for_event(&gate.as_event(), values[index])
+                    .is_err()
+                {
+                    self.shared
+                        .metal4_submit_fallback
+                        .fetch_add(1, atomic::Ordering::Relaxed);
+                    break 'attempt;
+                }
+                let mut frame = surface.as_ref().map(|surface| surface.lock());
+                let surface_resources = match frame.as_ref() {
+                    Some(frame) => match frame.import() {
+                        Some(resources) => Some(resources),
+                        None => {
+                            self.shared
+                                .metal4_submit_fallback
+                                .fetch_add(1, atomic::Ordering::Relaxed);
+                            break 'attempt;
+                        }
+                    },
+                    None => None,
+                };
+                if let Some((drawable, residency)) = &surface_resources {
+                    let current = frame.as_ref().expect("imported surface frame");
+                    // A CAMetalLayer maintains its own read-only set for all drawables.
+                    // Attach once per queue, not once per pass or presentation.
+                    let mut queues = current.queues.lock();
+                    queues.retain(|queue| queue.strong_count() != 0);
+                    let owner = Arc::downgrade(&self.shared);
+                    if !queues.iter().any(|queue| queue.ptr_eq(&owner)) {
+                        if native_queue.add_layer_residency_set(residency).is_err() {
+                            self.shared
+                                .metal4_submit_fallback
+                                .fetch_add(1, atomic::Ordering::Relaxed);
+                            break 'attempt;
+                        }
+                        queues.push(owner);
+                    }
+                    drop(queues);
+                    if !frame.as_ref().is_some_and(|frame| frame.used)
+                        && native_queue.wait_for_drawable(drawable).is_err()
+                    {
+                        self.shared
+                            .metal4_submit_fallback
+                            .fetch_add(1, atomic::Ordering::Relaxed);
+                        break 'attempt;
+                    }
+                }
+                let target = successor(index);
+                let target_value = successor_value(index);
+                // SAFETY: the successor is retained by this submission on the same device.
+                let signal = unsafe {
+                    metal_rust_ffi::__private::objects::metal::SharedEvent::from_retained_mtl_shared_event(target.clone())
+                };
+                let signal = metal_rust::metal::SharedEvent::from_ffi_shared_event(signal);
+                let callback_event = event_owner(target.clone());
+                // If enqueueing the signal fails, the second of feedback and failure
+                // releases the successor. Never signal early on the successful path.
+                let fallback = Arc::new(atomic::AtomicBool::new(false));
+                let callback_fallback = fallback.clone();
+                let queue_failed = Arc::clone(&timeline.failed);
+                let fence_failed = Arc::clone(&signal_fence.failed);
+                let feedback = completion.ticket();
+                if native_queue
+                    .submit_with_callback(vec![encoded], None, move |result| {
+                        if result.is_err() {
+                            queue_failed.store(true, atomic::Ordering::Release);
+                            fence_failed.store(true, atomic::Ordering::Release);
+                        }
+                        if callback_fallback.swap(true, atomic::Ordering::AcqRel) {
+                            if let Some(event) = &callback_event.shared_event {
+                                event.setSignaledValue(target_value);
+                            }
+                        }
+                        drop(feedback);
+                    })
+                    .is_ok()
+                {
+                    if let Some(frame) = frame.as_mut() {
+                        frame.used = true;
+                    }
+                    if native_queue
+                        .signal_event(&signal.as_event(), target_value)
+                        .is_err()
+                    {
+                        queue_usable = false;
+                        if fallback.swap(true, atomic::Ordering::AcqRel) {
+                            target.setSignaledValue(target_value);
+                        }
+                    }
+                    if is_render {
+                        self.shared
+                            .metal4_render_submissions
+                            .fetch_add(1, atomic::Ordering::AcqRel);
+                    } else if is_compute {
+                        self.shared
+                            .metal4_compute_submissions
+                            .fetch_add(1, atomic::Ordering::AcqRel);
+                    } else {
+                        self.shared
+                            .metal4_submissions
+                            .fetch_add(1, atomic::Ordering::AcqRel);
+                    }
+                    submitted = true;
+                } else {
+                    self.shared
+                        .metal4_submit_fallback
+                        .fetch_add(1, atomic::Ordering::Relaxed);
+                }
+            }
+            if !submitted {
+                let command = &command_buffers[index].raw;
+                command.encodeSignalEvent_value(successor(index).as_ref(), successor_value(index));
+                command.commit();
                 let previous = self
                     .shared
                     .command_buffer_created_not_submitted
@@ -1025,7 +1008,7 @@ impl Queue {
             }
         }
         progress_cb.commit();
-        finish_cb.commit();
+
         timeline.value = next;
         Ok(())
     }
@@ -1290,6 +1273,7 @@ pub struct QueueShared {
     pending_waits: PendingEvents,
     pending_signals: PendingEvents,
     relay: OnceCell<Relay>,
+    gate_pool: Arc<Mutex<Vec<Arc<Fence>>>>,
     #[cfg(feature = "metal-rust")]
     metal4_timeline: Mutex<Option<Metal4QueueTimeline>>,
     #[cfg(feature = "metal-rust")]
@@ -1315,10 +1299,16 @@ pub struct QueueShared {
 }
 
 #[cfg(feature = "metal-rust")]
+mod completion;
+#[cfg(feature = "metal-rust")]
+use completion::{Metal4Completion, Metal4Completions};
+
+#[cfg(feature = "metal-rust")]
 #[derive(Debug)]
 struct Metal4QueueTimeline {
     native_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
-    completion_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    work_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    completions: Metal4Completions,
     surface_progress: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     fence: Arc<Fence>,
     value: u64,
@@ -1326,6 +1316,24 @@ struct Metal4QueueTimeline {
 }
 
 impl QueueShared {
+    // Only completed, private gates enter the pool. Each reuse waits on a
+    // strictly larger value, so late consumers of the previous value stay valid.
+    fn take_gate(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLSharedEvent>>, crate::DeviceError> {
+        if let Some(owner) = self.gate_pool.lock().pop() {
+            if let Some(event) = &owner.shared_event {
+                if event.signaledValue() < u64::MAX {
+                    return Ok(event.clone());
+                }
+            }
+        }
+        self.raw
+            .device()
+            .newSharedEvent()
+            .ok_or(crate::DeviceError::OutOfMemory)
+    }
+
     fn new(raw: Retained<ProtocolObject<dyn MTLCommandQueue>>) -> Self {
         let relay = OnceCell::new();
         #[cfg(feature = "metal-rust")]
@@ -1343,9 +1351,15 @@ impl QueueShared {
                 let native = metal_rust::Device::from_ffi_device(unsafe {
                     metal_rust_ffi::Device::from_mtl_device(&device)
                 });
-                native.new_mtl4_command_queue().ok().map(|queue| {
-                    // SAFETY: the wrapper remains on this thread; retain the thread-safe native queue.
-                    unsafe { queue.as_ffi_command_queue().as_mtl4_command_queue() }.retain()
+                let make_queue = || {
+                    native.new_mtl4_command_queue().ok().map(|queue| {
+                        // SAFETY: the wrapper remains on this thread; retain the thread-safe native queue.
+                        unsafe { queue.as_ffi_command_queue().as_mtl4_command_queue() }.retain()
+                    })
+                };
+                make_queue().map(|render| {
+                    let work = make_queue().unwrap_or_else(|| render.clone());
+                    (render, work)
                 })
             } else {
                 None
@@ -1355,32 +1369,25 @@ impl QueueShared {
             } else {
                 None
             };
-            let completion_queue = if supported {
-                device.newCommandQueue()
-            } else {
-                None
-            };
-            event
-                .zip(native_queue)
-                .zip(surface_progress)
-                .zip(completion_queue)
-                .map(
-                    |(((event, native_queue), surface_progress), completion_queue)| {
-                        let _ = relay.set(Relay);
-                        Metal4QueueTimeline {
-                            native_queue,
-                            completion_queue,
-                            surface_progress,
-                            fence: Arc::new(Fence {
-                                sync: Arc::new((wgpu_sync::CondvarMutex::new(0), Condvar::new())),
-                                shared_event: Some(event),
-                                failed: Arc::new(atomic::AtomicBool::new(false)),
-                            }),
-                            value: 0,
+            event.zip(native_queue).zip(surface_progress).map(
+                |((event, (native_queue, work_queue)), surface_progress)| {
+                    let _ = relay.set(Relay);
+                    Metal4QueueTimeline {
+                        native_queue,
+                        work_queue,
+                        completions: Default::default(),
+
+                        surface_progress,
+                        fence: Arc::new(Fence {
+                            sync: Arc::new((wgpu_sync::CondvarMutex::new(0), Condvar::new())),
+                            shared_event: Some(event),
                             failed: Arc::new(atomic::AtomicBool::new(false)),
-                        }
-                    },
-                )
+                        }),
+                        value: 0,
+                        failed: Arc::new(atomic::AtomicBool::new(false)),
+                    }
+                },
+            )
         };
         Self {
             raw,
@@ -1388,6 +1395,7 @@ impl QueueShared {
             pending_waits: Mutex::new(Vec::new()),
             pending_signals: Mutex::new(Vec::new()),
             relay,
+            gate_pool: Default::default(),
             #[cfg(feature = "metal-rust")]
             metal4_timeline: Mutex::new(metal4_timeline),
             #[cfg(feature = "metal-rust")]
@@ -1425,11 +1433,16 @@ pub struct Device {
     icb: Option<Arc<icb::IcbContext>>,
 }
 
+#[cfg(feature = "metal-rust")]
+type LayerQueues = Arc<Mutex<Vec<alloc::sync::Weak<QueueShared>>>>;
+
 #[derive(Debug)]
 pub struct Surface {
     render_layer: Mutex<Retained<CAMetalLayer>>,
     swapchain_format: RwLock<Option<wgt::TextureFormat>>,
     extent: RwLock<wgt::Extent3d>,
+    #[cfg(feature = "metal-rust")]
+    layer_queues: LayerQueues,
     #[cfg(feature = "metal-rust")]
     metal4_presentations: Arc<(wgpu_sync::CondvarMutex<usize>, Condvar)>,
     /// Whether the hosting window has been visible at some point, see `acquire_texture`.
@@ -1445,6 +1458,7 @@ unsafe impl Sync for Surface {}
 #[cfg(feature = "metal-rust")]
 #[derive(Debug)]
 struct Metal4SurfaceFrame {
+    queues: LayerQueues,
     active: bool,
     used: bool,
     drawable: usize,
@@ -1747,9 +1761,6 @@ impl crate::Queue for Queue {
                                 .map_err(|_| {
                                     crate::SurfaceError::Device(crate::DeviceError::Lost)
                                 })?;
-                            queue.add_layer_residency_set(&residency).map_err(|_| {
-                                crate::SurfaceError::Device(crate::DeviceError::Lost)
-                            })?;
                             queue.signal_drawable(&drawable).map_err(|_| {
                                 crate::SurfaceError::Device(crate::DeviceError::Lost)
                             })?;
@@ -1777,9 +1788,6 @@ impl crate::Queue for Queue {
                                 return Err(crate::SurfaceError::Device(crate::DeviceError::Lost));
                             }
                             drawable.present().map_err(|_| {
-                                crate::SurfaceError::Device(crate::DeviceError::Lost)
-                            })?;
-                            queue.remove_layer_residency_set(&residency).map_err(|_| {
                                 crate::SurfaceError::Device(crate::DeviceError::Lost)
                             })?;
                             Ok(())

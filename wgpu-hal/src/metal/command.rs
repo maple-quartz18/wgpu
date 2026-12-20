@@ -518,12 +518,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let queue = &self.queue_shared.raw;
         let retain_references = self.shared.settings.retain_command_buffer_references;
         let gate = if self.queue_shared.relay.get().is_some() {
-            Some(
-                queue
-                    .device()
-                    .newSharedEvent()
-                    .ok_or(crate::DeviceError::OutOfMemory)?,
-            )
+            Some(self.queue_shared.take_gate()?)
         } else {
             None
         };
@@ -564,7 +559,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 cmd_buf_ref.setLabel(Some(&NSString::from_str(label)));
             }
             if let Some(gate) = &gate_for_encoding {
-                cmd_buf_ref.encodeWaitForEvent_value(gate.as_ref(), 1);
+                use objc2_metal::MTLSharedEvent;
+                cmd_buf_ref.encodeWaitForEvent_value(gate.as_ref(), gate.signaledValue() + 1);
             }
             cmd_buf_ref.to_owned()
         });
