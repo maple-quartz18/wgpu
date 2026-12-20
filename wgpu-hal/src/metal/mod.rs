@@ -1569,10 +1569,12 @@ impl crate::Queue for Queue {
                     .iter()
                     .any(|cb| cb.submission_gate.is_some());
                 if has_gates || !waits.is_empty() {
+                    // Draining pending waits can release the caller's last event reference.
+                    // Have this small synchronization buffer retain its events until completion.
                     let wait_cb = self
                         .shared
                         .raw
-                        .commandBufferWithUnretainedReferences()
+                        .commandBuffer()
                         .ok_or(crate::DeviceError::Lost)?;
                     wait_cb.setLabel(Some(ns_string!("(wgpu internal) Wait")));
                     for (event, value) in waits.drain(..) {
