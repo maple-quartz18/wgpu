@@ -951,8 +951,11 @@ impl Queue {
                 let feedback = completion.ticket();
                 if native_queue
                     .submit_with_callback(vec![encoded], None, move |result| {
-                        if result.is_err() {
-                            queue_failed.store(true, atomic::Ordering::Release);
+                        if let Err(error) = result {
+                            let stage = if is_render { "render" } else if is_compute { "compute" } else { "transfer" };
+                            if !queue_failed.swap(true, atomic::Ordering::AcqRel) {
+                                log::error!("Metal 4 {stage} failed: submission={next} command={index} fence={signal_value} signal={target_value} error={error:?}");
+                            }
                             fence_failed.store(true, atomic::Ordering::Release);
                         }
                         if callback_fallback.swap(true, atomic::Ordering::AcqRel) {
@@ -1768,11 +1771,14 @@ impl crate::Queue for Queue {
                             let presentations = Arc::clone(&surface.metal4_presentations);
                             *presentations.0.lock() += 1;
                             let callback_presentations = Arc::clone(&presentations);
+                            let sequence = timeline.value;
                             if queue
                                 .submit_with_callback(vec![marker], None, move |result| {
                                     let _keep_event_alive = &event_owner;
-                                    if result.is_err() {
-                                        queue_failed.store(true, atomic::Ordering::Release);
+                                    if let Err(error) = result {
+                                        if !queue_failed.swap(true, atomic::Ordering::AcqRel) {
+                                            log::error!("Metal 4 present marker failed: submission={sequence} error={error:?}");
+                                        }
                                     }
                                     let mut count = callback_presentations.0.lock();
                                     *count -= 1;
