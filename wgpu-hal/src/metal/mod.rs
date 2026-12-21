@@ -450,6 +450,8 @@ struct CapabilitiesQuery {
 
 #[derive(Debug)]
 struct PrivateCapabilities {
+    #[cfg(feature = "metal-rust")]
+    argument_buffers: bool,
     msl_version: MTLLanguageVersion,
     low_power: bool,
     headless: bool,
@@ -2978,6 +2980,58 @@ impl PipelineStageInfo {
     }
 }
 
+#[cfg(feature = "metal-rust")]
+std::thread_local! {
+    static INTEROP_PACKED_ICB: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Requests packed-resource ICB variants for render pipelines created by `f`.
+///
+/// The request is scoped to the calling thread and restored even if `f` panics.
+/// Regular wgpu pipelines and their resource layouts are unaffected.
+#[cfg(feature = "metal-rust")]
+pub fn with_metal_rust_packed_icb<T>(f: impl FnOnce() -> T) -> T {
+    INTEROP_PACKED_ICB.with(|enabled| {
+        struct Restore<'a>(&'a core::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(enabled, enabled.replace(true));
+        f()
+    })
+}
+
+#[cfg(feature = "metal-rust")]
+fn interop_packed_icb_requested() -> bool {
+    INTEROP_PACKED_ICB.with(core::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "metal-rust"))]
+#[test]
+fn packed_icb_scope_restores_state_after_nesting_and_panic() {
+    assert!(!interop_packed_icb_requested());
+    with_metal_rust_packed_icb(|| {
+        assert!(interop_packed_icb_requested());
+        with_metal_rust_packed_icb(|| assert!(interop_packed_icb_requested()));
+        assert!(interop_packed_icb_requested());
+    });
+    assert!(!interop_packed_icb_requested());
+    let _ = std::panic::catch_unwind(|| with_metal_rust_packed_icb(|| panic!("test unwind")));
+    assert!(!interop_packed_icb_requested());
+}
+
+#[cfg(feature = "metal-rust")]
+#[derive(Debug)]
+struct InteropPackedPipeline {
+    raw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    vertex_slot: Option<u32>,
+    fragment_slot: Option<u32>,
+    vertex_bindings: naga::back::msl::BindingMap,
+    fragment_bindings: naga::back::msl::BindingMap,
+}
+
 #[derive(Debug)]
 pub struct RenderPipeline {
     raw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -2985,6 +3039,8 @@ pub struct RenderPipeline {
     /// to ICBs; `None` when the device doesn't lower multi-draws or Metal
     /// rejects the variant.
     icb_raw: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    #[cfg(feature = "metal-rust")]
+    interop_packed: Option<InteropPackedPipeline>,
     vs_info: Option<PipelineStageInfo>,
     fs_info: Option<PipelineStageInfo>,
     ts_info: Option<PipelineStageInfo>,
@@ -3039,10 +3095,33 @@ pub type RenderBufferSizes = (u32, Vec<(u32, u32, u32)>, Vec<u32>);
 
 #[cfg(feature = "metal-rust")]
 impl RenderPipeline {
-    /// Returns the packed render-resource buffer slot, when used by the shader backend.
-    pub fn interop_resource_buffer_slot(&self, _stage: naga::ShaderStage) -> Option<u32> {
-        // The wgpu 31 MSL backend binds these resources individually.
-        None
+    /// Returns the packed resource slot for the Metal-Rust ICB pipeline variant.
+    /// Do not use this layout with the ordinary wgpu render pipeline.
+    pub fn interop_resource_buffer_slot(&self, stage: naga::ShaderStage) -> Option<u32> {
+        let packed = self.interop_packed.as_ref()?;
+        match stage {
+            naga::ShaderStage::Vertex => packed.vertex_slot,
+            naga::ShaderStage::Fragment => packed.fragment_slot,
+            _ => None,
+        }
+    }
+
+    /// Binding map for the optional packed ICB interop variant.
+    pub fn interop_icb_binding(
+        &self,
+        stage: naga::ShaderStage,
+        group: u32,
+        binding: u32,
+    ) -> Option<&naga::back::msl::BindTarget> {
+        let Some(packed) = &self.interop_packed else {
+            return self.interop_binding(stage, group, binding);
+        };
+        let map = match stage {
+            naga::ShaderStage::Vertex => &packed.vertex_bindings,
+            naga::ShaderStage::Fragment => &packed.fragment_bindings,
+            _ => return None,
+        };
+        map.get(&naga::ResourceBinding { group, binding })
     }
 
     /// Returns the Metal buffer slot corresponding to a wgpu vertex-buffer slot.

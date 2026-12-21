@@ -1946,6 +1946,8 @@ impl super::CapabilitiesQuery {
 
     pub fn private_capabilities(&self) -> super::PrivateCapabilities {
         super::PrivateCapabilities {
+            #[cfg(feature = "metal-rust")]
+            argument_buffers: self.argument_buffers.is_some(),
             msl_version: self.msl_version,
             low_power: self.low_power,
             headless: self.headless,

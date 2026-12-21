@@ -30,6 +30,35 @@ use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
 
 type DeviceResult<T> = Result<T, crate::DeviceError>;
 
+#[cfg(feature = "metal-rust")]
+fn interop_resource_slot(
+    layout: &super::PipelineLayout,
+    stage: naga::ShaderStage,
+    vertices: &[naga::back::msl::VertexBufferMapping],
+) -> Option<u32> {
+    let resources = &layout.per_stage_map[stage];
+    if !resources
+        .resources
+        .values()
+        .any(|target| target.texture.is_some() || target.sampler.is_some())
+    {
+        return None;
+    }
+    (0..MAX_BUFFERS).rev().find(|slot| {
+        let slot = *slot as u8;
+        resources.sizes_buffer != Some(slot)
+            && resources.immediates_buffer != Some(slot)
+            && !vertices.iter().any(|vertex| vertex.id == u32::from(slot))
+            && !resources.resources.values().any(|target| {
+                target.buffer == Some(slot)
+                    || target
+                        .external_texture
+                        .as_ref()
+                        .is_some_and(|external| external.params == slot)
+            })
+    })
+}
+
 /// True on arm64_32 (watchOS ILP32) targets.
 ///
 /// There are no Apple OSes that support both 32-bit applications and Metal,
@@ -56,6 +85,8 @@ struct CompiledShader {
     sized_bindings: Vec<(naga::ResourceBinding, u32)>,
 
     immutable_buffer_mask: usize,
+    #[cfg(feature = "metal-rust")]
+    used_bindings: Option<Vec<naga::ResourceBinding>>,
 }
 
 fn create_stencil_desc(
@@ -199,6 +230,7 @@ impl super::Device {
         layout: &super::PipelineLayout,
         primitive_class: MTLPrimitiveTopologyClass,
         naga_stage: naga::ShaderStage,
+        resource_buffer_slot: Option<u32>,
     ) -> Result<CompiledShader, crate::PipelineError> {
         match stage.module.source {
             ShaderModuleSource::Naga(ref naga_shader) => {
@@ -277,6 +309,7 @@ impl super::Device {
                 };
 
                 let pipeline_options = naga::back::msl::PipelineOptions {
+                    resource_buffer_slot,
                     entry_point: Some((naga_stage, stage.entry_point.to_owned())),
                     allow_and_force_point_size: match primitive_class {
                         MTLPrimitiveTopologyClass::Point => true,
@@ -336,6 +369,16 @@ impl super::Device {
 
                 // collect sizes indices, immutable buffers, and work group memory sizes
                 let ep_info = &module_info.get_entry_point(ep_index);
+                #[cfg(feature = "metal-rust")]
+                let used_bindings = module
+                    .global_variables
+                    .iter()
+                    .filter_map(|(handle, global)| {
+                        (!ep_info[handle].is_empty())
+                            .then_some(global.binding)
+                            .flatten()
+                    })
+                    .collect();
                 let mut wg_memory_sizes = Vec::new();
                 let mut sized_bindings = Vec::new();
                 let mut immutable_buffer_mask = 0;
@@ -397,6 +440,8 @@ impl super::Device {
                     wg_memory_sizes,
                     sized_bindings,
                     immutable_buffer_mask,
+                    #[cfg(feature = "metal-rust")]
+                    used_bindings: Some(used_bindings),
                 })
             }
             ShaderModuleSource::Passthrough(ref shader) => {
@@ -415,6 +460,8 @@ impl super::Device {
                     wg_memory_sizes: vec![],
                     sized_bindings: vec![],
                     immutable_buffer_mask: 0,
+                    #[cfg(feature = "metal-rust")]
+                    used_bindings: None,
                 })
             }
         }
@@ -740,7 +787,11 @@ impl super::Device {
         &self,
         pipeline: &super::RenderPipeline,
     ) -> Option<metal_rust::RenderPipelineState> {
-        let raw = pipeline.icb_raw.as_ref()?;
+        let raw = pipeline
+            .interop_packed
+            .as_ref()
+            .map(|packed| &packed.raw)
+            .or(pipeline.icb_raw.as_ref())?;
         if !core::ptr::eq(&*raw.device(), &*self.shared.device) {
             return None;
         }
@@ -1264,7 +1315,12 @@ impl crate::Device for super::Device {
             if let Some(label) = desc.label {
                 descriptor.setLabel(Some(&NSString::from_str(label)));
             }
-            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY) {
+            let argument_buffer_sampler =
+                self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY);
+            #[cfg(feature = "metal-rust")]
+            let argument_buffer_sampler = argument_buffer_sampler
+                || self.icb.is_some() && self.shared.private_caps.argument_buffers;
+            if argument_buffer_sampler {
                 descriptor.setSupportArgumentBuffers(true);
             }
             let raw = self
@@ -2011,6 +2067,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Vertex,
+                            None,
                         )?;
 
                         descriptor.setVertexFunction(Some(&vs.function));
@@ -2108,6 +2165,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Task,
+                            None,
                         )?;
                         unsafe { descriptor.setObjectFunction(Some(&ts.function)) };
                         if supports_mutability {
@@ -2137,6 +2195,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Mesh,
+                            None,
                         )?;
                         unsafe { descriptor.setMeshFunction(Some(&ms.function)) };
                         if supports_mutability {
@@ -2178,6 +2237,7 @@ impl crate::Device for super::Device {
                         desc.layout,
                         primitive_class,
                         naga::ShaderStage::Fragment,
+                        None,
                     )?;
 
                     unsafe { descriptor.setFragmentFunction(Some(&fs.function)) };
@@ -2349,11 +2409,150 @@ impl crate::Device for super::Device {
                 None
             };
 
+            // Only the native Metal-Rust bridge uses this alternate shader
+            // layout. The ordinary wgpu pipeline and its ICB lowering retain
+            // their original bindings.
+            #[cfg(feature = "metal-rust")]
+            let interop_packed = if super::interop_packed_icb_requested()
+                && icb_raw.is_none()
+                && request_icb_support
+                && self.shared.private_caps.argument_buffers
+            {
+                (|| {
+                    let crate::VertexProcessor::Standard {
+                        ref vertex_stage, ..
+                    } = desc.vertex_processor
+                    else {
+                        return None;
+                    };
+                    let fragment_stage = desc.fragment_stage.as_ref()?;
+                    // Restrict the first implementation to scalar sampled
+                    // textures and samplers. Binding arrays and external or
+                    // writable textures need a different argument layout.
+                    let eligible = |stage: &crate::ProgrammableStage<super::ShaderModule>| {
+                        let ShaderModuleSource::Naga(ref shader) = stage.module.source else {
+                            return false;
+                        };
+                        !shader.module.global_variables.iter().any(|(_, global)| {
+                            matches!(
+                                shader.module.types[global.ty].inner,
+                                naga::TypeInner::BindingArray { .. }
+                            )
+                        })
+                    };
+                    if !eligible(vertex_stage) || !eligible(fragment_stage) {
+                        return None;
+                    }
+                    let simple = |stage: naga::ShaderStage| {
+                        desc.layout.per_stage_map[stage]
+                            .resources
+                            .values()
+                            .all(|target| {
+                                target.external_texture.is_none()
+                                    && !(target.mutable && target.texture.is_some())
+                                    && !matches!(
+                                        target.sampler,
+                                        Some(naga::back::msl::BindSamplerTarget::Inline(_))
+                                    )
+                            })
+                    };
+                    if !simple(naga::ShaderStage::Vertex) || !simple(naga::ShaderStage::Fragment) {
+                        return None;
+                    }
+                    let vertices = &vs_info.as_ref()?.vertex_buffer_mappings;
+                    let vertex_slot =
+                        interop_resource_slot(desc.layout, naga::ShaderStage::Vertex, vertices);
+                    let fragment_slot =
+                        interop_resource_slot(desc.layout, naga::ShaderStage::Fragment, &[]);
+                    // If a stage has resources but no free slot, decline the variant.
+                    for (stage, slot) in [
+                        (naga::ShaderStage::Vertex, vertex_slot),
+                        (naga::ShaderStage::Fragment, fragment_slot),
+                    ] {
+                        if slot.is_none()
+                            && desc.layout.per_stage_map[stage]
+                                .resources
+                                .values()
+                                .any(|target| target.texture.is_some() || target.sampler.is_some())
+                        {
+                            return None;
+                        }
+                    }
+                    let vertex = self
+                        .load_shader(
+                            vertex_stage,
+                            vertices,
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Vertex,
+                            vertex_slot,
+                        )
+                        .ok()?;
+                    let fragment = self
+                        .load_shader(
+                            fragment_stage,
+                            &[],
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Fragment,
+                            fragment_slot,
+                        )
+                        .ok()?;
+                    let mut vertex_bindings = desc.layout.per_stage_map.vs.resources.clone();
+                    let mut fragment_bindings = desc.layout.per_stage_map.fs.resources.clone();
+                    if let Some(used) = &vertex.used_bindings {
+                        vertex_bindings.retain(|binding, target| {
+                            target.buffer.is_some() || used.contains(binding)
+                        });
+                    }
+                    if let Some(used) = &fragment.used_bindings {
+                        fragment_bindings.retain(|binding, target| {
+                            target.buffer.is_some() || used.contains(binding)
+                        });
+                    }
+                    let has_resources = |map: &naga::back::msl::BindingMap| {
+                        map.values()
+                            .any(|target| target.texture.is_some() || target.sampler.is_some())
+                    };
+                    let vertex_slot = vertex_slot.filter(|_| has_resources(&vertex_bindings));
+                    let fragment_slot = fragment_slot.filter(|_| has_resources(&fragment_bindings));
+                    if vertex_slot.is_none() && fragment_slot.is_none() {
+                        return None;
+                    }
+                    let MetalGenericRenderPipelineDescriptor::Standard(ref native_desc) =
+                        descriptor
+                    else {
+                        return None;
+                    };
+                    native_desc.setVertexFunction(Some(&vertex.function));
+                    native_desc.setFragmentFunction(Some(&fragment.function));
+                    let raw = create(&descriptor)
+                        .inspect_err(|error| {
+                            log::debug!(
+                                "Metal rejected packed ICB pipeline {:?}: {error:?}",
+                                desc.label
+                            )
+                        })
+                        .ok()?;
+                    Some(super::InteropPackedPipeline {
+                        raw,
+                        vertex_slot,
+                        fragment_slot,
+                        vertex_bindings,
+                        fragment_bindings,
+                    })
+                })()
+            } else {
+                None
+            };
+
             self.counters.render_pipelines.add(1);
 
             Ok(super::RenderPipeline {
                 raw,
                 icb_raw,
+                #[cfg(feature = "metal-rust")]
+                interop_packed,
                 vs_info,
                 fs_info,
                 ts_info,
@@ -2412,6 +2611,8 @@ impl crate::Device for super::Device {
                     wg_memory_sizes: vec![],
                     sized_bindings: vec![],
                     immutable_buffer_mask: 0,
+                    #[cfg(feature = "metal-rust")]
+                    used_bindings: None,
                 }
             } else {
                 self.load_shader(
@@ -2420,6 +2621,7 @@ impl crate::Device for super::Device {
                     desc.layout,
                     MTLPrimitiveTopologyClass::Unspecified,
                     naga::ShaderStage::Compute,
+                    None,
                 )?
             };
 

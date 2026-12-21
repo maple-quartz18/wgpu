@@ -404,6 +404,14 @@ pub struct VertexBufferMapping {
 #[cfg_attr(feature = "deserialize", derive(serde::Deserialize))]
 #[cfg_attr(feature = "deserialize", serde(default))]
 pub struct PipelineOptions {
+    /// Pack scalar texture and sampler arguments into an argument buffer at this slot.
+    ///
+    /// Texture slot `n` maps to argument ID `2 * n` and sampler slot `n` to
+    /// `2 * n + 1`. The caller must choose a slot that does not overlap other
+    /// buffers and must supply an identical native argument-buffer layout.
+    /// This is intended for native ICB pipelines and is disabled by default.
+    pub resource_buffer_slot: Option<u32>,
+
     /// The entry point to write.
     ///
     /// Entry points are identified by a shader stage specification,
@@ -898,4 +906,61 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
 #[test]
 fn test_error_size() {
     assert_eq!(size_of::<Error>(), 40);
+}
+
+#[cfg(all(test, feature = "wgsl-in"))]
+mod packed_resource_tests {
+    use super::*;
+
+    #[test]
+    fn texture_and_sampler_can_use_separate_argument_buffer_ids() {
+        let module = crate::front::wgsl::parse_str(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var smp: sampler;\n\
+             @fragment fn main() -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, smp, vec2<f32>(0.5));\n\
+             }",
+        )
+        .unwrap();
+        let info = crate::valid::Validator::new(
+            crate::valid::ValidationFlags::all(),
+            crate::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let mut resources = EntryPointResources::default();
+        resources.resources.insert(
+            crate::ResourceBinding {
+                group: 0,
+                binding: 0,
+            },
+            BindTarget {
+                texture: Some(2),
+                ..Default::default()
+            },
+        );
+        resources.resources.insert(
+            crate::ResourceBinding {
+                group: 0,
+                binding: 1,
+            },
+            BindTarget {
+                sampler: Some(BindSamplerTarget::Resource(2)),
+                ..Default::default()
+            },
+        );
+        let mut options = Options::default();
+        options.per_entry_point_map.insert("main".into(), resources);
+        let mut pipeline = PipelineOptions::default();
+        let (direct, _) = write_string(&module, &info, &options, &pipeline).unwrap();
+        assert!(direct.contains("[[texture(2)]]"));
+        assert!(direct.contains("[[sampler(2)]]"));
+        pipeline.resource_buffer_slot = Some(3);
+        let (packed, _) = write_string(&module, &info, &options, &pipeline).unwrap();
+        assert!(packed.contains("[[id(4)]]"), "{packed}");
+        assert!(packed.contains("[[id(5)]]"), "{packed}");
+        assert!(packed.contains("[[buffer(3)]]"), "{packed}");
+        assert!(!packed.contains("[[texture(2)]]"), "{packed}");
+        assert!(!packed.contains("[[sampler(2)]]"), "{packed}");
+    }
 }
