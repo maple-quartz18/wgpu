@@ -960,7 +960,7 @@ static METAL_RUST_WGPU_RENDER: GpuTestConfiguration = GpuTestConfiguration::new(
         for (depth_clear, expected) in [(0.25, [0, 0, 0, 255]), (0.75, [255, 0, 0, 255])] {
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[], texture_binding_view_dimension: None });
         let view = texture.create_view(&Default::default());
-        let depth = ctx.device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[], texture_binding_view_dimension: None });
+        let depth = ctx.device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[], texture_binding_view_dimension: None });
         let depth_view = depth.create_view(&Default::default());
         let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 1024, usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST, mapped_at_creation: false });
         let vertices = ctx.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 24, usage: BufferUsages::VERTEX, mapped_at_creation: true });
@@ -981,8 +981,8 @@ static METAL_RUST_WGPU_RENDER: GpuTestConfiguration = GpuTestConfiguration::new(
             let state = unsafe { hal.metal_rust_render_state(&raw_pipeline) }.unwrap();
             let native_vertices = unsafe { hal.metal_rust_buffer(&vertices.as_hal::<wgpu::hal::api::Metal>().unwrap()) }.unwrap();
             drop(raw_pipeline);
-            let native_texture = unsafe { hal.metal_rust_texture_view(&view.as_hal::<wgpu::hal::api::Metal>().unwrap()) }.unwrap();
-            let native_depth = unsafe { hal.metal_rust_texture_view(&depth_view.as_hal::<wgpu::hal::api::Metal>().unwrap()) }.unwrap();
+            let native_texture = unsafe { hal.metal_rust_render_attachment_texture(&view.as_hal::<wgpu::hal::api::Metal>().unwrap()) }.unwrap();
+            let native_depth = unsafe { hal.metal_rust_render_attachment_texture(&depth_view.as_hal::<wgpu::hal::api::Metal>().unwrap()) }.unwrap();
             drop(hal);
             let native_queue = native.new_mtl4_command_queue().unwrap();
             let allocator = native.new_mtl4_command_allocator().unwrap();

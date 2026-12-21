@@ -655,6 +655,38 @@ impl super::Device {
         Some(metal_rust::Texture::from_ffi_texture(native))
     }
 
+    /// Imports the native texture used for a base-level render attachment.
+    ///
+    /// Unlike the shader-facing view, this texture is suitable for attachment
+    /// use even when the shader view has a non-renderable depth swizzle.
+    /// Nonzero attachment levels and slices require explicit render-pass
+    /// subresource selection and are therefore rejected by this helper.
+    ///
+    /// # Safety
+    /// The caller must keep the wgpu owner alive and synchronize all GPU
+    /// accesses through completion. The caller must use the texture only as the
+    /// corresponding render attachment and respect its format and usage.
+    #[cfg(feature = "metal-rust")]
+    pub unsafe fn metal_rust_render_attachment_texture(
+        &self,
+        view: &super::TextureView,
+    ) -> Option<metal_rust::Texture> {
+        let attachment = &view.attachment;
+        if attachment.base_mip_level != 0
+            || attachment.base_array_layer != 0
+            || !core::ptr::eq(&*attachment.texture.device(), &*self.shared.device)
+            || !attachment
+                .texture
+                .usage()
+                .contains(MTLTextureUsage::RenderTarget)
+        {
+            return None;
+        }
+        // SAFETY: the caller maintains resource lifetime and synchronization.
+        let native = unsafe { metal_rust_ffi::Texture::from_mtl_texture(&attachment.texture) };
+        Some(metal_rust::Texture::from_ffi_texture(native))
+    }
+
     /// Imports a sampler owned by this device.
     ///
     /// # Safety
