@@ -47,6 +47,10 @@ allow = [
 ]
 private = { ignore = true }
 
+[[licenses.exceptions]]
+name = "ar_archive_writer"
+allow = ["Apache-2.0 WITH LLVM-exception"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
