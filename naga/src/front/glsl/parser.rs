@@ -47,11 +47,13 @@ impl<'source> ParsingContext<'source> {
     {
         self.recursion_depth += 1;
         #[cfg(all(
+            feature = "glsl-native-stack",
             std,
             any(target_os = "linux", target_os = "windows", target_os = "macos")
         ))]
         const MAX_LIVE_PARSER_DEPTH: u32 = super::MAX_RECURSION_DEPTH;
         #[cfg(not(all(
+            feature = "glsl-native-stack",
             std,
             any(target_os = "linux", target_os = "windows", target_os = "macos")
         )))]
@@ -64,11 +66,13 @@ impl<'source> ParsingContext<'source> {
             });
         }
         #[cfg(all(
+            feature = "glsl-native-stack",
             std,
             any(target_os = "linux", target_os = "windows", target_os = "macos")
         ))]
         let ret = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || f(self));
         #[cfg(not(all(
+            feature = "glsl-native-stack",
             std,
             any(target_os = "linux", target_os = "windows", target_os = "macos")
         )))]

@@ -21,7 +21,9 @@ all-features = true
 [features]
 default = []
 dot-out = []
-glsl-in = ["dep:pp-rs", "dep:stacker"]
+glsl-in = ["dep:pp-rs"]
+# Opt in to native stack growth for deeply nested GLSL.
+glsl-native-stack = ["dep:stacker"]
 glsl-out = []
 
 ## Enables outputting to the Metal Shading Language (MSL).

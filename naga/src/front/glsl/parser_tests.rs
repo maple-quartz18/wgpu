@@ -981,6 +981,7 @@ fn accepts_moderately_nested_parentheses() {
 
 #[test]
 #[cfg(all(
+    feature = "glsl-native-stack",
     std,
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
