@@ -801,6 +801,11 @@ impl super::Adapter {
         let max_color_attachment_bytes_per_sample =
             max_color_attachments * wgt::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST;
 
+        let max_texture_units = texture_unit_limit(
+            unsafe { gl.get_parameter_i32(glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS) },
+            unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_IMAGE_UNITS) },
+        );
+
         let limits = crate::auxil::adjust_raw_limits(wgt::Limits {
             max_texture_dimension_1d: max_texture_size,
             max_texture_dimension_2d: max_texture_size,
@@ -815,8 +820,8 @@ impl super::Adapter {
             max_bindings_per_bind_group: u32::MAX,
             max_dynamic_uniform_buffers_per_pipeline_layout: max_uniform_buffers_per_shader_stage,
             max_dynamic_storage_buffers_per_pipeline_layout: max_storage_buffers_per_shader_stage,
-            max_sampled_textures_per_shader_stage: super::MAX_TEXTURE_SLOTS as u32,
-            max_samplers_per_shader_stage: super::MAX_SAMPLERS as u32,
+            max_sampled_textures_per_shader_stage: max_texture_units,
+            max_samplers_per_shader_stage: max_texture_units,
             max_storage_buffers_per_shader_stage,
             max_storage_buffers_in_vertex_stage: 0,
             max_storage_buffers_in_fragment_stage: 0,
@@ -1488,8 +1493,20 @@ unsafe impl Sync for super::Adapter {}
 #[cfg(send_sync)]
 unsafe impl Send for super::Adapter {}
 
+fn texture_unit_limit(vertex: i32, fragment: i32) -> u32 {
+    (vertex.min(fragment).max(0) as u32).clamp(16, super::MAX_TEXTURE_SLOTS as u32)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn texture_limits_follow_the_smaller_stage_and_internal_capacity() {
+        assert_eq!(super::texture_unit_limit(32, 32), 32);
+        assert_eq!(super::texture_unit_limit(64, 64), 32);
+        assert_eq!(super::texture_unit_limit(16, 32), 16);
+        assert_eq!(super::texture_unit_limit(-1, 32), 16);
+    }
+
     use super::super::Adapter;
 
     #[test]
