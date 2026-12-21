@@ -594,8 +594,13 @@ impl<'a> Context<'a> {
                 pointer
             }
             HirExprKind::Select { base, ref field } => {
-                let base = self.lower_expect_inner(stmt, frontend, base, pos)?.0;
-
+                let base_pos = match pos {
+                    ExprPos::Rhs if !self.is_const => ExprPos::AccessBase {
+                        constant_index: true,
+                    },
+                    other => other,
+                };
+                let base = self.lower_expect_inner(stmt, frontend, base, base_pos)?.0;
                 frontend.field_selection(self, pos, base, field, meta)?
             }
             HirExprKind::Literal(literal) if pos != ExprPos::Lhs => {
@@ -790,6 +795,7 @@ impl<'a> Context<'a> {
                         BinaryOperator::Add
                         | BinaryOperator::Subtract
                         | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
                         | BinaryOperator::And
                         | BinaryOperator::ExclusiveOr
                         | BinaryOperator::InclusiveOr
@@ -813,6 +819,7 @@ impl<'a> Context<'a> {
                         BinaryOperator::Add
                         | BinaryOperator::Subtract
                         | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
                         | BinaryOperator::And
                         | BinaryOperator::ExclusiveOr
                         | BinaryOperator::InclusiveOr => {
@@ -1330,10 +1337,24 @@ impl<'a> Context<'a> {
                                 meta,
                             });
                         }
-                        let lowered_array = self.lower_expect_inner(stmt, frontend, object, pos)?.0;
-                        let array_type = self.resolve_type(lowered_array, meta)?;
+                        let lowered_array = self
+                            .lower_expect_inner(
+                                stmt,
+                                frontend,
+                                object,
+                                ExprPos::AccessBase {
+                                    constant_index: true,
+                                },
+                            )?
+                            .0;
+                        let array_type = match *self.resolve_type(lowered_array, meta)? {
+                            TypeInner::Pointer { base, .. } => {
+                                self.module.types[base].inner.clone()
+                            }
+                            ref ty => ty.clone(),
+                        };
 
-                        match *array_type {
+                        match array_type {
                             TypeInner::Array {
                                 size: crate::ArraySize::Constant(size),
                                 ..

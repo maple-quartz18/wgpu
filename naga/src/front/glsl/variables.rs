@@ -210,6 +210,8 @@ impl Frontend {
                     "gl_DrawID" => BuiltIn::DrawIndex,
                     "gl_SubgroupSize" => BuiltIn::SubgroupSize,
                     "gl_SubgroupInvocationID" => BuiltIn::SubgroupInvocationId,
+                    "gl_SubgroupID" => BuiltIn::SubgroupId,
+                    "gl_NumSubgroups" => BuiltIn::NumSubgroups,
                     _ => return Ok(None),
                 };
 

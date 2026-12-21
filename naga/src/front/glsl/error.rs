@@ -129,7 +129,22 @@ pub enum ErrorKind {
     #[error("Interface variables take more than {limit} locations")]
     InterfaceTooLarge { limit: u32 },
     /// The shader exceeded the frontend's nesting or expression-height limit.
-    #[error("Shader nesting exceeds the frontend's safe depth limit")]
+    #[cfg_attr(
+        all(
+            feature = "glsl-native-stack",
+            std,
+            any(target_os = "linux", target_os = "windows", target_os = "macos")
+        ),
+        error("Shader nesting exceeds 200 levels")
+    )]
+    #[cfg_attr(
+        not(all(
+            feature = "glsl-native-stack",
+            std,
+            any(target_os = "linux", target_os = "windows", target_os = "macos")
+        )),
+        error("Shader nesting exceeds the frontend's safe depth limit")
+    )]
     RecursionLimitExceeded,
     /// A semantic error was detected in the shader.
     #[error("{0}")]

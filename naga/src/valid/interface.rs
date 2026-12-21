@@ -284,6 +284,9 @@ impl VaryingContext<'_> {
                     built_in,
                     crate::BuiltIn::SubgroupId | crate::BuiltIn::SubgroupInvocationId
                 ) && ep.workgroup_size[1..].iter().any(|&s| s > 1)
+                    && !self
+                        .capabilities
+                        .contains(Capabilities::GLSL_MULTIDIMENSIONAL_SUBGROUP)
                 {
                     return Err(VaryingError::InvalidMultiDimensionalSubgroupBuiltIn);
                 }

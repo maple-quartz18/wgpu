@@ -1009,3 +1009,22 @@ fn accepts_sunrise_depth_on_two_megabyte_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn multidimensional_subgroup_ids_need_an_explicit_capability() {
+    let source = "#version 450\nlayout(local_size_x = 2, local_size_y = 2) in;\nvoid main() { uint i = gl_SubgroupID; }";
+    let module = Frontend::default()
+        .parse(&Options::from(ShaderStage::Compute), source)
+        .unwrap();
+    let all = crate::valid::Capabilities::all();
+    let flags = crate::valid::ValidationFlags::all();
+    assert!(crate::valid::Validator::new(
+        flags,
+        all - crate::valid::Capabilities::GLSL_MULTIDIMENSIONAL_SUBGROUP
+    )
+    .validate(&module)
+    .is_err());
+    crate::valid::Validator::new(flags, all)
+        .validate(&module)
+        .unwrap();
+}

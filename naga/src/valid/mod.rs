@@ -261,7 +261,8 @@ bitflags::bitflags! {
         /// [`unrestricted_pointer_parameters`]: https://www.w3.org/TR/WGSL/#language_extension-unrestricted_pointer_parameters
         const UNRESTRICTED_POINTER_PARAMETERS = 1 << 47;
 
-        // Free flag slot at 1 << 28
+        /// GLSL subgroup IDs in multidimensional workgroups on supporting backends.
+        const GLSL_MULTIDIMENSIONAL_SUBGROUP = 1 << 28;
     }
 }
 

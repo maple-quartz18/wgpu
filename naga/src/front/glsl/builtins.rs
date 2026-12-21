@@ -265,6 +265,50 @@ pub fn inject_builtin(
 
             texture_args_generator(TextureArgsOptions::SHADOW | variations.into(), f)
         }
+        "textureGather" | "textureGatherOffset" => {
+            let offset = name == "textureGatherOffset";
+            let f = |kind, dim, arrayed, multi, shadow| {
+                // Gathers read 2D, 2D array, cube and cube array images, offsets only 2D ones.
+                if multi || !matches!(dim, Dim::D2 | Dim::Cube) || (offset && dim == Dim::Cube) {
+                    return;
+                }
+                let class = match shadow {
+                    true => ImageClass::Depth { multi },
+                    false => ImageClass::Sampled { kind, multi },
+                };
+                let image = TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class,
+                };
+                let coords = image_dims_to_coords_size(dim) + arrayed as usize;
+                let mut args = vec![image, make_coords_arg(coords, Sk::Float)];
+                if shadow {
+                    // textureGather(gsamplerShadow, P, float refZ [, ivec2 offset])
+                    args.push(TypeInner::Scalar(Scalar::F32));
+                }
+                if offset {
+                    args.push(make_coords_arg(2, Sk::Sint));
+                }
+                let builtin = MacroCall::TextureGather { offset, shadow };
+                if !shadow {
+                    // The optional component, a constant.
+                    let mut with_comp = args.clone();
+                    with_comp.push(TypeInner::Scalar(Scalar::I32));
+                    declaration
+                        .overloads
+                        .push(module.add_builtin(with_comp, builtin));
+                }
+                declaration
+                    .overloads
+                    .push(module.add_builtin(args, builtin));
+            };
+
+            texture_args_generator(
+                TextureArgsOptions::SHADOW | TextureArgsOptions::CUBE_ARRAY | variations.into(),
+                f,
+            )
+        }
         "textureSize" => {
             let f = |kind, dim, arrayed, multi, shadow| {
                 let class = match shadow {
@@ -1053,11 +1097,193 @@ fn inject_standard_builtins(
         "barrier" => declaration
             .overloads
             .push(module.add_builtin(Vec::new(), MacroCall::Barrier)),
+        "atomicAdd" | "atomicMin" | "atomicMax" | "atomicAnd" | "atomicOr" | "atomicXor"
+        | "atomicExchange" | "atomicCompSwap" => {
+            let compare = name == "atomicCompSwap";
+            for scalar in [Scalar::I32, Scalar::U32] {
+                let mut args = vec![TypeInner::Scalar(scalar), TypeInner::Scalar(scalar)];
+                if compare {
+                    args.push(TypeInner::Scalar(scalar));
+                }
+                let mut overload = module.add_builtin(args, MacroCall::Atomic(atomic_kind(name)));
+                overload.parameters_info[0].qualifier = ParameterQualifier::InOut;
+                declaration.overloads.push(overload);
+            }
+        }
+        "imageAtomicAdd"
+        | "imageAtomicMin"
+        | "imageAtomicMax"
+        | "imageAtomicAnd"
+        | "imageAtomicOr"
+        | "imageAtomicXor"
+        | "imageAtomicExchange"
+        | "imageAtomicCompSwap" => {
+            let compare = name == "imageAtomicCompSwap";
+            let kind = atomic_kind(&name["image".len()..].replacen('A', "a", 1));
+            for sk in [Sk::Sint, Sk::Uint] {
+                for (dim, arrayed) in [
+                    (Dim::D1, false),
+                    (Dim::D2, false),
+                    (Dim::D3, false),
+                    (Dim::D1, true),
+                    (Dim::D2, true),
+                ] {
+                    let image = TypeInner::Image {
+                        dim,
+                        arrayed,
+                        class: ImageClass::Storage {
+                            format: sk.dummy_storage_format(),
+                            access: crate::StorageAccess::ATOMIC,
+                        },
+                    };
+                    let size = image_dims_to_coords_size(dim) + arrayed as usize;
+                    let scalar = TypeInner::Scalar(Scalar { kind: sk, width: 4 });
+                    let mut args = vec![image, make_coords_arg(size, Sk::Sint), scalar.clone()];
+                    if compare {
+                        args.push(scalar);
+                    }
+                    declaration
+                        .overloads
+                        .push(module.add_builtin(args, MacroCall::ImageAtomic(kind)));
+                }
+            }
+        }
         "subgroupBarrier" => declaration
             .overloads
             .push(module.add_builtin(Vec::new(), MacroCall::SubgroupBarrier)),
+        "subgroupAll" | "subgroupAny" => {
+            let op = match name {
+                "subgroupAll" => crate::SubgroupOperation::All,
+                _ => crate::SubgroupOperation::Any,
+            };
+            let builtin = MacroCall::SubgroupCollective(op, crate::CollectiveOperation::Reduce);
+            declaration
+                .overloads
+                .push(module.add_builtin(vec![TypeInner::Scalar(Scalar::BOOL)], builtin))
+        }
+        "subgroupBallot" => declaration.overloads.push(module.add_builtin(
+            vec![TypeInner::Scalar(Scalar::BOOL)],
+            MacroCall::SubgroupBallot,
+        )),
+        _ if subgroup_collective(name).is_some() => {
+            let (op, collective) = subgroup_collective(name).unwrap();
+            let kinds: &[Scalar] = match op {
+                crate::SubgroupOperation::And
+                | crate::SubgroupOperation::Or
+                | crate::SubgroupOperation::Xor => &[Scalar::I32, Scalar::U32, Scalar::BOOL],
+                _ => &[Scalar::F32, Scalar::I32, Scalar::U32],
+            };
+            for &scalar in kinds {
+                for size in [
+                    None,
+                    Some(VectorSize::Bi),
+                    Some(VectorSize::Tri),
+                    Some(VectorSize::Quad),
+                ] {
+                    let ty = match size {
+                        Some(size) => TypeInner::Vector { size, scalar },
+                        None => TypeInner::Scalar(scalar),
+                    };
+                    declaration.overloads.push(
+                        module.add_builtin(vec![ty], MacroCall::SubgroupCollective(op, collective)),
+                    );
+                }
+            }
+        }
+        "subgroupBroadcastFirst"
+        | "subgroupBroadcast"
+        | "subgroupShuffle"
+        | "subgroupShuffleXor"
+        | "subgroupShuffleUp"
+        | "subgroupShuffleDown"
+        | "subgroupQuadSwapHorizontal"
+        | "subgroupQuadSwapVertical"
+        | "subgroupQuadSwapDiagonal" => {
+            // GL_KHR_shader_subgroup_quad: the quad swaps take only the value.
+            let indexed = !matches!(
+                gather_kind(name),
+                GatherKind::BroadcastFirst | GatherKind::QuadSwap(_)
+            );
+            for scalar in [Scalar::F32, Scalar::I32, Scalar::U32, Scalar::BOOL] {
+                for size in [
+                    None,
+                    Some(VectorSize::Bi),
+                    Some(VectorSize::Tri),
+                    Some(VectorSize::Quad),
+                ] {
+                    let ty = match size {
+                        Some(size) => TypeInner::Vector { size, scalar },
+                        None => TypeInner::Scalar(scalar),
+                    };
+                    let mut args = vec![ty];
+                    if indexed {
+                        args.push(TypeInner::Scalar(Scalar::U32));
+                    }
+                    declaration.overloads.push(
+                        module.add_builtin(args, MacroCall::SubgroupGather(gather_kind(name))),
+                    );
+                }
+            }
+        }
         // Add common builtins with floats
         _ => inject_common_builtin(declaration, module, name, 4),
+    }
+}
+
+/// Injects the builtins into declaration that need doubles
+/// `subgroupAdd`, `subgroupInclusiveMul`, `subgroupExclusiveXor`...: the operation and how it
+/// combines.
+fn subgroup_collective(
+    name: &str,
+) -> Option<(crate::SubgroupOperation, crate::CollectiveOperation)> {
+    use crate::{CollectiveOperation as C, SubgroupOperation as O};
+    let rest = name.strip_prefix("subgroup")?;
+    let (collective, rest) = if let Some(r) = rest.strip_prefix("Inclusive") {
+        (C::InclusiveScan, r)
+    } else if let Some(r) = rest.strip_prefix("Exclusive") {
+        (C::ExclusiveScan, r)
+    } else {
+        (C::Reduce, rest)
+    };
+    let op = match rest {
+        "Add" => O::Add,
+        "Mul" => O::Mul,
+        "Min" => O::Min,
+        "Max" => O::Max,
+        "And" => O::And,
+        "Or" => O::Or,
+        "Xor" => O::Xor,
+        _ => return None,
+    };
+    // Scans exist for sums and products only; the backends have no others.
+    if collective != C::Reduce && !matches!(op, O::Add | O::Mul) {
+        return None;
+    }
+    Some((op, collective))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GatherKind {
+    BroadcastFirst,
+    Broadcast,
+    Shuffle,
+    ShuffleXor,
+    ShuffleUp,
+    ShuffleDown,
+    QuadSwap(crate::Direction),
+}
+
+fn gather_kind(name: &str) -> GatherKind {
+    match name {
+        "subgroupBroadcastFirst" => GatherKind::BroadcastFirst,
+        "subgroupBroadcast" => GatherKind::Broadcast,
+        "subgroupShuffle" => GatherKind::Shuffle,
+        "subgroupShuffleXor" => GatherKind::ShuffleXor,
+        "subgroupShuffleUp" => GatherKind::ShuffleUp,
+        "subgroupQuadSwapHorizontal" => GatherKind::QuadSwap(crate::Direction::X),
+        "subgroupQuadSwapVertical" => GatherKind::QuadSwap(crate::Direction::Y),
+        "subgroupQuadSwapDiagonal" => GatherKind::QuadSwap(crate::Direction::Diagonal),
+        _ => GatherKind::ShuffleDown,
     }
 }
 
@@ -1551,6 +1777,47 @@ fn inject_common_builtin(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AtomicKind {
+    Add,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompSwap,
+}
+
+fn atomic_kind(name: &str) -> AtomicKind {
+    match name {
+        "atomicAdd" => AtomicKind::Add,
+        "atomicMin" => AtomicKind::Min,
+        "atomicMax" => AtomicKind::Max,
+        "atomicAnd" => AtomicKind::And,
+        "atomicOr" => AtomicKind::Or,
+        "atomicXor" => AtomicKind::Xor,
+        "atomicExchange" => AtomicKind::Exchange,
+        _ => AtomicKind::CompSwap,
+    }
+}
+
+impl AtomicKind {
+    /// The IR function; `compare` is `atomicCompSwap`'s comparand.
+    const fn function(self, compare: Option<Handle<Expression>>) -> crate::AtomicFunction {
+        use crate::AtomicFunction as F;
+        match self {
+            AtomicKind::Add => F::Add,
+            AtomicKind::Min => F::Min,
+            AtomicKind::Max => F::Max,
+            AtomicKind::And => F::And,
+            AtomicKind::Or => F::InclusiveOr,
+            AtomicKind::Xor => F::ExclusiveOr,
+            AtomicKind::Exchange | AtomicKind::CompSwap => F::Exchange { compare },
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TextureLevelType {
     None,
@@ -1568,6 +1835,10 @@ pub enum MacroCall {
         offset: bool,
         shadow: bool,
         level_type: TextureLevelType,
+    },
+    TextureGather {
+        offset: bool,
+        shadow: bool,
     },
     TextureSize {
         arrayed: bool,
@@ -1595,6 +1866,12 @@ pub enum MacroCall {
     Derivate(Axis, Ctrl),
     Barrier,
     SubgroupBarrier,
+    /// `atomicAdd(inout mem, data)`...: the first argument is the pointer itself.
+    SubgroupCollective(crate::SubgroupOperation, crate::CollectiveOperation),
+    SubgroupGather(GatherKind),
+    SubgroupBallot,
+    Atomic(AtomicKind),
+    ImageAtomic(AtomicKind),
     /// SmoothStep needs a separate variant because it might need it's inputs
     /// to be splatted depending on the overload
     SmoothStep {
@@ -1732,11 +2009,85 @@ impl MacroCall {
                         .get(num_args)
                         .copied()
                         .map_or(SampleLevel::Auto, SampleLevel::Bias);
+                    if frontend.meta.stage != crate::ShaderStage::Fragment {
+                        level = SampleLevel::Zero;
+                    }
                 }
 
                 texture_call(ctx, args[0], level, comps, texture_offset, meta)?
             }
 
+            MacroCall::TextureGather { offset, shadow } => {
+                let mut coords = args[1];
+                let mut extra = None;
+                if shadow {
+                    // The depth reference goes where `coordinate_components` looks for it: the
+                    // component after the coordinates, or a separate value past four.
+                    let size = match *ctx.resolve_type(coords, meta)? {
+                        TypeInner::Vector { size, .. } => size,
+                        _ => unreachable!(),
+                    };
+                    match size {
+                        VectorSize::Quad => extra = Some(args[2]),
+                        _ => {
+                            let size = match size {
+                                VectorSize::Bi => VectorSize::Tri,
+                                _ => VectorSize::Quad,
+                            };
+                            let ty = ctx.module.types.insert(
+                                Type {
+                                    name: None,
+                                    inner: TypeInner::Vector {
+                                        size,
+                                        scalar: Scalar::F32,
+                                    },
+                                },
+                                Span::default(),
+                            );
+                            coords = ctx.add_expression(
+                                Expression::Compose {
+                                    ty,
+                                    components: vec![coords, args[2]],
+                                },
+                                meta,
+                            )?;
+                        }
+                    }
+                }
+                let comps = frontend.coordinate_components(ctx, args[0], coords, extra, meta)?;
+                let mut next = 2 + shadow as usize;
+                let texture_offset = match offset {
+                    true => {
+                        next += 1;
+                        Some(args[next - 1])
+                    }
+                    false => None,
+                };
+                let component = match args.get(next) {
+                    Some(&comp) => gather_component(ctx, comp, meta)?,
+                    None => crate::SwizzleComponent::X,
+                };
+                let Some(sampler) = ctx.samplers.get(&args[0]).copied() else {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError("Bad call".into()),
+                        meta,
+                    });
+                };
+                ctx.add_expression(
+                    Expression::ImageSample {
+                        image: args[0],
+                        sampler,
+                        gather: Some(component),
+                        coordinate: comps.coordinate,
+                        array_index: comps.array_index,
+                        offset: texture_offset,
+                        level: SampleLevel::Zero,
+                        depth_ref: comps.depth_ref,
+                        clamp_to_edge: false,
+                    },
+                    meta,
+                )?
+            }
             MacroCall::TextureSize { arrayed } => {
                 let mut expr = ctx.add_expression(
                     Expression::ImageQuery {
@@ -2102,6 +2453,164 @@ impl MacroCall {
                 );
                 return Ok(None);
             }
+            MacroCall::SubgroupCollective(op, collective_op) => {
+                let inner = ctx.resolve_type(args[0], meta)?.clone();
+                let ty = ctx
+                    .module
+                    .types
+                    .insert(Type { name: None, inner }, Span::default());
+                ctx.emit_end();
+                let result =
+                    ctx.add_expression(Expression::SubgroupOperationResult { ty }, meta)?;
+                ctx.body.push(
+                    crate::Statement::SubgroupCollectiveOperation {
+                        op,
+                        collective_op,
+                        argument: args[0],
+                        result,
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                result
+            }
+            MacroCall::SubgroupGather(kind) => {
+                use crate::GatherMode as G;
+                let inner = ctx.resolve_type(args[0], meta)?.clone();
+                let ty = ctx
+                    .module
+                    .types
+                    .insert(Type { name: None, inner }, Span::default());
+                let mode = match kind {
+                    GatherKind::BroadcastFirst => G::BroadcastFirst,
+                    GatherKind::Broadcast => G::Broadcast(args[1]),
+                    GatherKind::Shuffle => G::Shuffle(args[1]),
+                    GatherKind::ShuffleXor => G::ShuffleXor(args[1]),
+                    GatherKind::ShuffleUp => G::ShuffleUp(args[1]),
+                    GatherKind::ShuffleDown => G::ShuffleDown(args[1]),
+                    GatherKind::QuadSwap(direction) => G::QuadSwap(direction),
+                };
+                ctx.emit_end();
+                let result =
+                    ctx.add_expression(Expression::SubgroupOperationResult { ty }, meta)?;
+                ctx.body.push(
+                    crate::Statement::SubgroupGather {
+                        mode,
+                        argument: args[0],
+                        result,
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                result
+            }
+            MacroCall::Atomic(kind) => {
+                let pointer = args[0];
+                frontend.record_atomic_access(ctx, pointer, meta)?;
+                let scalar = match *ctx.resolve_type(args[1], meta)? {
+                    TypeInner::Scalar(s) => s,
+                    _ => Scalar::U32,
+                };
+                let (compare, value) = match kind {
+                    AtomicKind::CompSwap => (Some(args[1]), args[2]),
+                    _ => (None, args[1]),
+                };
+                ctx.emit_end();
+                let ty = if compare.is_some() {
+                    ctx.module.generate_predeclared_type(
+                        crate::PredeclaredType::AtomicCompareExchangeWeakResult(scalar),
+                    )
+                } else {
+                    ctx.module.types.insert(
+                        Type {
+                            name: None,
+                            inner: TypeInner::Scalar(scalar),
+                        },
+                        Span::default(),
+                    )
+                };
+                let result = ctx.add_expression(
+                    Expression::AtomicResult {
+                        ty,
+                        comparison: compare.is_some(),
+                    },
+                    meta,
+                )?;
+                ctx.body.push(
+                    crate::Statement::Atomic {
+                        pointer,
+                        fun: kind.function(compare),
+                        value,
+                        result: Some(result),
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                if compare.is_some() {
+                    // GLSL returns the old value.
+                    ctx.add_expression(
+                        Expression::AccessIndex {
+                            base: result,
+                            index: 0,
+                        },
+                        meta,
+                    )?
+                } else {
+                    result
+                }
+            }
+            MacroCall::ImageAtomic(kind) => {
+                frontend.image_atomic_access(ctx, args[0]);
+                let comps = frontend.coordinate_components(ctx, args[0], args[1], None, meta)?;
+                let (compare, value) = match kind {
+                    AtomicKind::CompSwap => (Some(args[2]), args[3]),
+                    _ => (None, args[2]),
+                };
+                // Naga's image atomics give no result: the old value is the texel loaded just
+                // before (exact unless another invocation writes it in between).
+                let old = ctx.add_expression(
+                    Expression::ImageLoad {
+                        image: args[0],
+                        coordinate: comps.coordinate,
+                        array_index: comps.array_index,
+                        sample: None,
+                        level: None,
+                    },
+                    meta,
+                )?;
+                let old = ctx.add_expression(
+                    Expression::AccessIndex {
+                        base: old,
+                        index: 0,
+                    },
+                    meta,
+                )?;
+                ctx.emit_restart();
+                ctx.body.push(
+                    crate::Statement::ImageAtomic {
+                        image: args[0],
+                        coordinate: comps.coordinate,
+                        array_index: comps.array_index,
+                        fun: kind.function(compare),
+                        value,
+                    },
+                    meta,
+                );
+                old
+            }
+            MacroCall::SubgroupBallot => {
+                ctx.emit_end();
+                let result = ctx.add_expression(Expression::SubgroupBallotResult, meta)?;
+                ctx.body.push(
+                    crate::Statement::SubgroupBallot {
+                        result,
+                        predicate: args[0],
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                result
+            }
             MacroCall::SmoothStep { splatted } => {
                 ctx.implicit_splat(&mut args[0], meta, splatted)?;
                 ctx.implicit_splat(&mut args[1], meta, splatted)?;
@@ -2118,6 +2627,38 @@ impl MacroCall {
                 )?
             }
         }))
+    }
+}
+
+/// The component a gather reads: `comp` must be a constant 0 to 3.
+fn gather_component(
+    ctx: &mut Context,
+    comp: Handle<Expression>,
+    meta: Span,
+) -> Result<crate::SwizzleComponent> {
+    let value = match ctx[comp] {
+        Expression::Literal(crate::Literal::I32(v)) => Some(v as i64),
+        Expression::Literal(crate::Literal::U32(v)) => Some(v as i64),
+        Expression::Constant(c) => {
+            match ctx.module.global_expressions[ctx.module.constants[c].init] {
+                Expression::Literal(crate::Literal::I32(v)) => Some(v as i64),
+                Expression::Literal(crate::Literal::U32(v)) => Some(v as i64),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match value {
+        Some(0) => Ok(crate::SwizzleComponent::X),
+        Some(1) => Ok(crate::SwizzleComponent::Y),
+        Some(2) => Ok(crate::SwizzleComponent::Z),
+        Some(3) => Ok(crate::SwizzleComponent::W),
+        _ => Err(Error {
+            kind: ErrorKind::SemanticError(
+                "textureGather's component must be a constant from 0 to 3".into(),
+            ),
+            meta,
+        }),
     }
 }
 
