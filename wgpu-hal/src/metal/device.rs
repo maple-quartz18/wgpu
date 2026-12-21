@@ -730,6 +730,26 @@ impl super::Device {
         Some(metal_rust::RenderPipelineState::from_ffi_render_pipeline_state(state))
     }
 
+    /// Imports the ICB-capable variant of a render pipeline, if available.
+    ///
+    /// # Safety
+    /// Keep the wgpu pipeline alive and supply matching attachments, bindings,
+    /// render state, and synchronization through completion of native work.
+    #[cfg(feature = "metal-rust")]
+    pub unsafe fn metal_rust_icb_render_pipeline(
+        &self,
+        pipeline: &super::RenderPipeline,
+    ) -> Option<metal_rust::RenderPipelineState> {
+        let raw = pipeline.icb_raw.as_ref()?;
+        if !core::ptr::eq(&*raw.device(), &*self.shared.device) {
+            return None;
+        }
+        // SAFETY: the caller maintains the pipeline and native work invariants.
+        let state =
+            unsafe { metal_rust_ffi::RenderPipelineState::from_mtl_render_pipeline_state(raw) };
+        Some(metal_rust::RenderPipelineState::from_ffi_render_pipeline_state(state))
+    }
+
     /// Imports the dynamic state associated with this render pipeline.
     ///
     /// # Safety
