@@ -978,3 +978,33 @@ fn accepts_moderately_nested_parentheses() {
         .parse(&Options::from(ShaderStage::Vertex), &shader)
         .unwrap();
 }
+
+#[test]
+#[cfg(all(
+    std,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+fn accepts_sunrise_depth_on_two_megabyte_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            for shader in [
+                format!(
+                    "#version 450\nvoid main() {{ float x = {}1.0{}; }}",
+                    "(".repeat(190),
+                    ")".repeat(190)
+                ),
+                format!(
+                    "#version 450\nvoid main() {{ {}float x = 1.0; }}",
+                    "if (true) ".repeat(190)
+                ),
+            ] {
+                Frontend::default()
+                    .parse(&Options::from(ShaderStage::Vertex), &shader)
+                    .unwrap();
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

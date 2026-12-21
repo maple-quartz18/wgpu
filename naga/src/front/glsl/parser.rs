@@ -40,13 +40,21 @@ impl<'source> ParsingContext<'source> {
         }
     }
 
-    /// Bounds live recursive-descent frames. Naga 31 uses more stack per
-    /// production than Naga 30, so this separate limit also fits a 2 MiB thread stack.
+    /// Bounds live recursive-descent frames and grows native stacks when needed.
     pub(super) fn track_recursion<F, R>(&mut self, meta: Span, f: F) -> Result<R>
     where
         F: FnOnce(&mut Self) -> Result<R>,
     {
         self.recursion_depth += 1;
+        #[cfg(all(
+            std,
+            any(target_os = "linux", target_os = "windows", target_os = "macos")
+        ))]
+        const MAX_LIVE_PARSER_DEPTH: u32 = super::MAX_RECURSION_DEPTH;
+        #[cfg(not(all(
+            std,
+            any(target_os = "linux", target_os = "windows", target_os = "macos")
+        )))]
         const MAX_LIVE_PARSER_DEPTH: u32 = 64;
         if self.recursion_depth > MAX_LIVE_PARSER_DEPTH {
             self.recursion_depth -= 1;
@@ -55,6 +63,15 @@ impl<'source> ParsingContext<'source> {
                 meta,
             });
         }
+        #[cfg(all(
+            std,
+            any(target_os = "linux", target_os = "windows", target_os = "macos")
+        ))]
+        let ret = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || f(self));
+        #[cfg(not(all(
+            std,
+            any(target_os = "linux", target_os = "windows", target_os = "macos")
+        )))]
         let ret = f(self);
         self.recursion_depth -= 1;
         ret

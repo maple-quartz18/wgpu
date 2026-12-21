@@ -21,7 +21,7 @@ all-features = true
 [features]
 default = []
 dot-out = []
-glsl-in = ["dep:pp-rs"]
+glsl-in = ["dep:pp-rs", "dep:stacker", "dep:psm"]
 glsl-out = []
 
 ## Enables outputting to the Metal Shading Language (MSL).
@@ -135,3 +135,8 @@ missing_debug_implementations = "warn"
 std_instead_of_alloc = "warn"
 std_instead_of_core = "warn"
 alloc_instead_of_core = "warn"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+stacker = { version = "0.1.25", optional = true }
+# Keep the stack switch implementation compatible with the workspace license policy.
+psm = { version = "=0.1.24", optional = true }
