@@ -131,8 +131,8 @@ pub struct Api;
 
 //Note: we can support more samplers if not every one of them is used at a time,
 // but it probably doesn't worth it.
-const MAX_TEXTURE_SLOTS: usize = 16;
-const MAX_SAMPLERS: usize = 16;
+const MAX_TEXTURE_SLOTS: usize = 32;
+const MAX_SAMPLERS: usize = 32;
 const MAX_VERTEX_ATTRIBUTES: usize = 16;
 const ZERO_BUFFER_SIZE: usize = 256 << 10;
 const MAX_IMMEDIATES: usize = 64;
